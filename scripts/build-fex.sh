@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the patched FEX-Emu: StonkGuy/FEX at the pinned tag (branch eac-2610 = FEX-2610 + the patches described in
+# Builds the patched FEX-Emu: StonkGuy/FEX at the pinned tag (branch eac-2611 = FEX-2611.1 + the patches described in
 # docs/patches.md; patches/ is a generated snapshot of the same commits).
 #
 #   scripts/build-fex.sh            clone (if needed) + configure + build into ./work/FEX/build

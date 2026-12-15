@@ -437,7 +437,7 @@ reference, InstCountCI (108/108), and a live VRChat session (EAC session, world 
 
 ## Applying
 
-`scripts/build-fex.sh` clones FEX-Emu 2610 and applies the series in order; it is idempotent (re-running on an already
+`scripts/build-fex.sh` clones `StonkGuy/FEX` at the pinned tag (`eac-2611.1`, where the series is already applied); it is idempotent (re-running on an already
 patched tree is a no-op). See the Quick start in the [README](../README.md).
 
 ## Fork it

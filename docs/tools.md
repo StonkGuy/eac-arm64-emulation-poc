@@ -45,7 +45,7 @@ frame-rate dips are a host power-budget throttle, and to test for it on your own
 
 ## Building the tests
 
-The tests live in [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2610) under [`eac-tests/`](https://github.com/StonkGuy/FEX/tree/eac-2610/eac-tests)
+The tests live in [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) under [`eac-tests/`](https://github.com/StonkGuy/FEX/tree/eac-2611/eac-tests)
 (`work/FEX/eac-tests/` after `scripts/build-fex.sh`); `eac-tests/run-all.sh` builds and runs them all, and
 `scripts/vm/run-test-in-vm.sh <binary>` runs one in a throw-away VM. `static-link.py` (a copy ships in
 `eac-tests/tools/`) is a minimal linker for one freestanding x86-64 object, so the tests build on an aarch64 machine
