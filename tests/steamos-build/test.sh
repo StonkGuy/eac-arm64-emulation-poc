@@ -24,10 +24,11 @@ fi
 EOF
 printf '#!/bin/sh\necho 3\n' > "$d/bin/nproc"
 chmod +x "$d/bin/"*
+unset JOBS MOCK_HEAD
 export PATH="$d/bin:$PATH" WORK="$d/work with spaces" MOCK_LOG="$d/commands"
 sh "$SCRIPT" > "$d/out" 2>&1 || { cat "$d/out"; exit 1; }
 grep -q '^git <clone> <--depth> <1> <--branch> <eac-2611.1>' "$MOCK_LOG"
-! grep -q '<--recurse-submodules>' "$MOCK_LOG"
+if grep -q '<--recurse-submodules>' "$MOCK_LOG"; then echo 'FAIL clone used --recurse-submodules' >&2; exit 1; fi
 echo 'ok   clone fetches only the pinned tag without unused submodules'
 grep -q '^git <submodule> <update> <--init> <--recursive> <--depth> <1> <--> <Source/Common/cpp-optparse> <External/fmt> <External/drm-headers> <External/xxhash> <External/jemalloc_glibc> <External/range-v3> <External/unordered_dense> <External/rpmalloc>$' "$MOCK_LOG"
 echo 'ok   shallow-fetches only the eight Runtime dependencies'
@@ -38,7 +39,7 @@ grep -q '^cmake <--install> <build-steam> <--component> <Runtime> <--strip>$' "$
 echo 'ok   strips only the staged Runtime component'
 : > "$MOCK_LOG"
 JOBS=2 sh "$SCRIPT" > "$d/out" 2>&1 || { cat "$d/out"; exit 1; }
-! grep -q '^git <clone>' "$MOCK_LOG"
+if grep -q '^git <clone>' "$MOCK_LOG"; then echo 'FAIL existing checkout was cloned again' >&2; exit 1; fi
 grep -q '^git <submodule> <update>' "$MOCK_LOG"
 grep -q '<-j2>$' "$MOCK_LOG"
 echo 'ok   reuses an existing checkout and respects JOBS'

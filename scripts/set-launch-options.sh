@@ -13,7 +13,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # WINE_CPU_TOPOLOGY is Proton's own setting: N logical CPUs mapped onto guest CPU ids (repeats allowed).
 #   VRC_REPORT_CPUS (16; 0 = do not set)   VM_CPUS (guest CPU count; default = host performance cores, as muvm picks them)
 REPORT=${VRC_REPORT_CPUS:-16}
-GUEST=${VM_CPUS:-$(n=0; for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do [ "$(cat "$f")" -gt 2500000 ] && n=$((n + 1)); done; echo $n)}
+GUEST=${VM_CPUS:-$(n=0; for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do [ -r "$f" ] && [ "$(cat "$f" 2>/dev/null)" -gt 2500000 ] 2>/dev/null && n=$((n + 1)); done; echo $n)}
 [ "$GUEST" -ge 1 ] 2>/dev/null || GUEST=$(nproc)
 TOPO=""
 if [ "$REPORT" -gt "$GUEST" ]; then
