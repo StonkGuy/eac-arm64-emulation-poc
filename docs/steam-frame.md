@@ -106,7 +106,7 @@ over repeated runs with warm caches. No Frame performance gain is claimed here w
   0033; rebuild and reinstall.
 * `stage incomplete` / `install incomplete` from `install-fex-tool.sh`: the build did not finish; re-run `build-fex.sh`.
 * A tree from an older script version: `build-fex.sh` refuses it and prints the `rm -rf` to run.
-* `eac-tests/ptrace-inject` in [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2610/eac-tests) is the quickest
+* `eac-tests/ptrace-inject` in [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611/eac-tests) is the quickest
   check that the emulation behaves.
 
 More in [troubleshooting.md](troubleshooting.md). What each patch does: [patches.md](patches.md).
