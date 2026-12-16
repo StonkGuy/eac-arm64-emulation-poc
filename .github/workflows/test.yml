@@ -20,7 +20,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test scripts without changing a real Steam installation
         run: |
-          sh -n scripts/steamos/build-fex.sh scripts/steamos/install-fex-tool.sh
+          sh -n scripts/build-fex.sh scripts/export-patches.sh scripts/set-launch-options.sh scripts/steamos/build-fex.sh scripts/steamos/install-fex-tool.sh
+          sh tests/export-patches/test.sh
           sh tests/set-launch-options/test.sh
           sh tests/steamos-build/test.sh
           sh tests/steamos-install/test.sh
