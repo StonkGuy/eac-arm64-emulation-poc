@@ -45,7 +45,7 @@ Linux.
 
 | you need | why |
 |---|---|
-| **FEX-Emu 2611.1 with the patches: [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) tag `eac-2611.1`** | see [docs/patches.md](docs/patches.md); build with `scripts/build-fex.sh` |
+| **FEX-Emu 2611.1 with the patches: [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) tag `eac-2611.2`** | see [docs/patches.md](docs/patches.md); build with `scripts/build-fex.sh` |
 | **an arm64 Linux host** (tested: Apple M2 with Fedora Asahi Remix + muvm, or macOS 27 with a steamac libkrun guest) | a host with 16 KB pages needs a guest with 4 KB pages, hence the muvm VM; on a 4 KB-page host FEX runs directly (untested) |
 | **Proton Experimental 11.0** and the *Proton EasyAntiCheat Runtime*, Steam on the same side of the VM boundary as FEX | the versions everything here was measured with |
 | host memory tuning (`scripts/host-tune.sh`, Asahi, 16 GB) | with 16 GB the host runs out of memory around an 8 GB VM plus the GPU buffers; zswap/zram/watermark settings keep the OOM killer away |
@@ -110,7 +110,7 @@ On a Steam Frame (or another SteamOS arm64 device), follow [docs/steam-frame.md]
 
 ```sh
 sudo dnf install steam muvm fex-emu && steam          # base install, log in, install VRChat, launch it once
-scripts/build-fex.sh                                  # clones and builds StonkGuy/FEX tag eac-2611.1 into work/FEX
+scripts/build-fex.sh                                  # clones and builds StonkGuy/FEX tag eac-2611.2 into work/FEX
 scripts/vm/install-overlay.sh
 (cd work/FEX/eac-tests/ptrace-inject && ./build.sh clang)
 scripts/vm/run-test-in-vm.sh work/FEX/eac-tests/ptrace-inject/ptrace_inject_test   # must print RESULT: PASS
