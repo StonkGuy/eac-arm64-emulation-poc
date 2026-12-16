@@ -23,10 +23,13 @@ if [ ! -d "$WORK/FEX/.git" ]; then
   git clone --branch "$FEX_EAC_TAG" --recurse-submodules --shallow-submodules "$FEX_REPO" "$WORK/FEX"
 fi
 cd "$WORK/FEX"
-# A tree from an older version of this script (upstream FEX-2610 with patches/ applied) or another tag is not updated
-# in place.
+# A clean checkout of an older fork tag is updated in place; a dirty tree or a tree from an older build-fex.sh
+# (upstream FEX-2610 with patches/ applied) is refused.
 if [ "$(git rev-parse HEAD)" != "$FEX_EAC_SHA" ]; then
-  if [ "$(git rev-parse -q --verify "$FEX_EAC_TAG^{commit}" || true)" = "$FEX_EAC_SHA" ] && git diff --quiet HEAD; then
+  if git diff --quiet HEAD && [ "$(git rev-parse -q --verify "$FEX_EAC_TAG^{commit}" 2>/dev/null || true)" != "$FEX_EAC_SHA" ]; then
+    git fetch origin "refs/tags/$FEX_EAC_TAG:refs/tags/$FEX_EAC_TAG" || true
+  fi
+  if [ "$(git rev-parse -q --verify "$FEX_EAC_TAG^{commit}" 2>/dev/null || true)" = "$FEX_EAC_SHA" ] && git diff --quiet HEAD; then
     git checkout -q "$FEX_EAC_TAG" && git submodule update --init --recursive --depth 1
   else
     echo "$WORK/FEX is not $FEX_EAC_TAG ($FEX_EAC_SHA); probably a tree from an older build-fex.sh." >&2

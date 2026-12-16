@@ -32,11 +32,15 @@ chk "$U1" 'DXVK_HUD=fps' "user1: VRChat has the new options"
 chk "$U2" 'keep-last' "user2: the app after a VRChat block without options is untouched"
 chk "$U2" 'DXVK_HUD=fps' "user2: VRChat gets a LaunchOptions line"
 [ "$(grep -c LaunchOptions "$U2")" = 2 ] && echo "ok   user2: exactly two LaunchOptions lines" || { echo "FAIL user2: LaunchOptions count"; fail=1; }
-# Also check auto-detected CPU path (VM_CPUS unset) produces no cpufreq read errors
-cp "$U1" "$d/auto/userdata/1/config/localconfig.vdf"
-if STEAM_ROOT="$d/auto" sh "$S" > /dev/null 2>"$d/err" && [ ! -s "$d/err" ] && grep -q 'DXVK_CONFIG_FILE=' "$d/auto/userdata/1/config/localconfig.vdf"; then
-  echo "ok   auto-detect CPU count produces no stderr"
+# Also check auto-detected CPU path (VM_CPUS unset) produces no cpufreq read errors and actually replaces options
+AUTO=$d/auto/userdata/1/config/localconfig.vdf
+{ printf '"UserLocalConfigStore"\n{\n\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"apps"\n\t\t\t\t{\n'
+  app 438100 "$(lo 'BEFORE_AUTO')"
+  printf '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n'; } > "$AUTO"
+if STEAM_ROOT="$d/auto" sh "$S" > /dev/null 2>"$d/err" && [ ! -s "$d/err" ] &&
+   ! grep -q '"BEFORE_AUTO"' "$AUTO" && grep -q 'DXVK_CONFIG_FILE=' "$AUTO"; then
+  echo "ok   auto-detect CPU count produces no stderr and replaces options"
 else
-  echo "FAIL auto-detect CPU count stderr"; sed 's/^/     /' "$d/err"; fail=1
+  echo "FAIL auto-detect CPU count stderr or option replacement"; sed 's/^/     /' "$d/err"; fail=1
 fi
 [ $fail = 0 ] && echo PASS || { echo FAILED; exit 1; }

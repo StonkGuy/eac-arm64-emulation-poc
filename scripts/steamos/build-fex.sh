@@ -17,10 +17,16 @@ if [ ! -d "$SRC/.git" ]; then
 fi
 cd "$SRC"
 
-# The tree must be the pinned commit. A tree from an older build-fex.sh (upstream FEX-2610 with the patch files
-# applied by git am) or from another tag is not updated in place.
+# The tree must be the pinned commit. A clean checkout of an older fork tag is updated in place by fetching the
+# pinned tag; a dirty tree or a tree from an older build-fex.sh (upstream FEX-2610 with git am patches) is refused.
 HEADSHA=$(git rev-parse HEAD)
 if [ "$HEADSHA" != "$FEX_EAC_SHA" ]; then
+  if git diff --quiet HEAD; then
+    if ! git cat-file -e "$FEX_EAC_TAG^{commit}" 2>/dev/null ||
+       [ "$(git rev-parse "$FEX_EAC_TAG^{commit}")" != "$FEX_EAC_SHA" ]; then
+      git fetch --depth 1 origin "refs/tags/$FEX_EAC_TAG:refs/tags/$FEX_EAC_TAG" || true
+    fi
+  fi
   if git cat-file -e "$FEX_EAC_TAG^{commit}" 2>/dev/null &&
      [ "$(git rev-parse "$FEX_EAC_TAG^{commit}")" = "$FEX_EAC_SHA" ] && git diff --quiet HEAD; then
     git checkout -q "$FEX_EAC_TAG"
