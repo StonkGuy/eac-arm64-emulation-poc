@@ -79,7 +79,7 @@ An emulator is only wrong relative to something. Every test above is written to 
 well, so the expected values come from a real kernel rather than from FEX's own current behaviour.
 
 ```
-tests/<name>/build.sh native        # builds for the host's own architecture with the system compiler
+eac-tests/<name>/build.sh native    # builds for the host's own architecture with the system compiler
 ./<name>_test                       # in the test's directory; exit status = number of failed checks, 0 = PASS
 ```
 

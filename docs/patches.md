@@ -1,6 +1,6 @@
 # The patch series
 
-Fifty-three patches against **FEX-Emu 2611.1** (base commit `4f9c1f1`; until `eac-2610.5` the series was on FEX-2610 `14c9268`). 0001–0010 were developed and measured on 2609.1
+Eighty-six source commits against **FEX-Emu 2611.1** (base commit `4f9c1f1`; fifty-three in `eac-2611.1`, plus follow-up fixes in `eac-2611.2` and `eac-2611.3`; until `eac-2610.5` the series was on FEX-2610 `14c9268`). 0001–0010 were developed and measured on 2609.1
 (`9fbdc00`) and rebase onto 2610 with no code changes; 0011–0020 were written against 2610; 0022–0026 on top of 0001–0020
 (`0021` is withdrawn, see below); 0033 and 0035 were added on top of 0026, 0036–0039 and 0041–0053 (group H) in `eac-2610.3`, 0054–0070 (group I) in `eac-2610.4`, and 0071 (group J) in `eac-2610.5`; `eac-2611.1` rebased the series onto FEX-2611.1 and left out five patches that it provides (K). They are not all the same kind of thing, so they are
 grouped here by what they are for.
@@ -428,8 +428,9 @@ reference, InstCountCI (108/108), and a live VRChat session (EAC session, world 
   tests stay in `eac-tests/`.
 - **Adapted:** 0004, 0011 and 0042 (text only; 0011's `CPUIDFault` moved with upstream's thread state), 0055 (to
   upstream's larger fault record), 0060 and 0065 (merged with upstream's partial-instruction fault decoding).
-- **Disk cache:** 0056 is the fork's format version, now revision 1 on upstream version 43 (`33067`); the revisions
-  0057, 0062 and 0068 are folded into it. A cache written by an `eac-2610` build is not reused.
+- **Disk cache:** 0056 is the fork's format version, starting at revision 1 on upstream version 43 (`33067`) in
+  `eac-2611.1` and now revision 4 (`33835`) in `eac-2611.3`; the earlier `eac-2610` revisions 0057, 0062 and 0068
+  were folded into it. A cache written by an older revision or an `eac-2610` build is not reused.
 - **InstCountCI:** 0058, 0063 and 0069 are replaced by 0072 and 0073, regenerated on an Arm64 runner: POPF and POP SS
   take three more instructions, MOV from FS/GS one more (0054, 0055).
 - FEX-2611 itself reports more CPU features to the guest (for example BF16, AVX-NE-CONVERT, SHA512, SERIALIZE), which

@@ -4,7 +4,7 @@
 
 > **提醒：此处有龙（风险较高），请注意相关风险。** 我个人尚未观察到任何问题，但这是在开发者不支持的配置（模拟的 x86 CPU，通常还在虚拟机内）上运行受反作弊保护的游戏的尝试。反作弊或游戏服务条款可能将其视为违规，账号可能被采取行动；请使用你承受得起损失的账号。这些脚本会替换 Steam 的 FEX 工具内的文件（`restore` 会恢复 Valve 的原版文件），此处任何内容均未得到 Valve、Epic Games、FEX-Emu 项目或任何游戏开发商的认可。不提供任何担保；参见[许可协议](#许可协议)。
 
-这是一个独立的仓库。它记录了调查过程以及对 **FEX-Emu**（2610；基于 2609.1 开发）所做的修改，这些修改是在 arm64 主机上启动一款带 Epic 的 Easy Anti-Cheat for Linux/Proton 的 x86-64 游戏所必需的：修改以补丁文件的形式保留，你可以自行应用，并附有说明每个补丁修复了什么问题的测试，以及发现这些问题的诊断工具。
+这是一个独立的仓库。它记录了调查过程以及对 **FEX-Emu**（2611.1；基于 2609.1 开发）所做的修改，这些修改是在 arm64 主机上启动一款带 Epic 的 Easy Anti-Cheat for Linux/Proton 的 x86-64 游戏所必需的：修改以补丁文件的形式保留，你可以自行应用，并附有说明每个补丁修复了什么问题的测试，以及发现这些问题的诊断工具。
 
 ![VRChat 在 Apple M2 上的 Fedora Asahi Remix 中通过打补丁的 FEX-Emu 运行，旁边是主机的 `fastfetch`](docs/img/vrchat-m2.png)
 
@@ -54,7 +54,7 @@
 
 | 层 | 内容 | 类型 | 位置 |
 |---|---|---|---|
-| **FEX-Emu（模拟器）** | 0001 `ptrace` 模拟，0007/0008/0010 信号与 seccomp 保真度，0004 失效，0002 SMC 热页，0011–0020 内核保真度缺口（调试寄存器、`/proc`、`arch_prctl`、regset、`restart_syscall`、信号帧），0022/0023/0025/0026 主机栈、故障与单步保真度，0033 `/proc/<pid>/maps`，0035 SMC 远程写入，0036–0039/0041–0053 陷阱、exec 与系统调用修复，0024 分析器选项，0003/0005/0006/0009 诊断 | **新源代码**，FEX-2610 上每个补丁一个提交 | [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2610) 分支 `eac-2610`（测试在 `eac-tests/` 中），由 `scripts/build-fex.sh` 构建；`patches/` 是生成的快照 |
+| **FEX-Emu（模拟器）** | 0001 `ptrace` 模拟，0007/0008/0010 信号与 seccomp 保真度，0004 失效，0002 SMC 热页，0011–0020 内核保真度缺口（调试寄存器、`/proc`、`arch_prctl`、regset、`restart_syscall`、信号帧），0022/0023/0025/0026 主机栈、故障与单步保真度，0033 `/proc/<pid>/maps`，0035 SMC 远程写入，0036–0039/0041–0053 陷阱、exec 与系统调用修复，0024 分析器选项，0003/0005/0006/0009 诊断 | **新源代码**，FEX-2611.1 上每个补丁一个提交 | [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) 分支 `eac-2611`（测试在 `eac-tests/` 中），由 `scripts/build-fex.sh` 构建；`patches/` 是生成的快照 |
 | **Proton / Wine** | `WINE_CPU_TOPOLOGY=16:…`（报告 16 个 CPU；修复 join 前的卡顿） | **原版 Proton 设置**，无补丁 | 启动选项，`scripts/set-launch-options.sh` |
 | | `EAC_LAUNCHERDIR`、`PROTON_EAC_RUNTIME`（加载 EAC 运行时）、`WINEDEBUG=-all`、`PROTON_USE_XALIA=0` | 原版 Proton 设置 | 启动选项 |
 | | `DXVK_CONFIG_FILE` → `dxgi.maxDeviceMemory`/`maxSharedMemory` = 3072 | 原版 DXVK 设置 | `scripts/dxvk.conf` |
