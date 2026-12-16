@@ -13,8 +13,8 @@ set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WORK:-$REPO/work}
 FEX_REPO=https://github.com/StonkGuy/FEX.git
-FEX_EAC_TAG=eac-2611.2
-FEX_EAC_SHA=aa61b7f002adc622f94449312e872ead92bd02d9
+FEX_EAC_TAG=eac-2611.3
+FEX_EAC_SHA=0a3f5ed6616b170168d6c12a3bb213082c1a67c1
 JOBS=${JOBS:-$(nproc)}
 CC=${CC:-clang}; CXX=${CXX:-clang++}
 

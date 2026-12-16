@@ -22,7 +22,7 @@
 
 | 你需要 | 原因 |
 |---|---|
-| **FEX-Emu 2611.1 及补丁：[StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) 标签 `eac-2611.2`** | 参见 [docs/patches.md](docs/patches.md)；用 `scripts/build-fex.sh` 构建 |
+| **FEX-Emu 2611.1 及补丁：[StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) 标签 `eac-2611.3`** | 参见 [docs/patches.md](docs/patches.md)；用 `scripts/build-fex.sh` 构建 |
 | **arm64 Linux 主机**（已验证：Apple M2 + Fedora Asahi Remix + muvm，或 macOS 27 + steamac libkrun 客户机） | 16 KB 页面的主机需要 4 KB 页面的客户机，因此需要 muvm 虚拟机；在 4 KB 页面主机上 FEX 可直接运行（未测试） |
 | **Proton Experimental 11.0** 和 *Proton EasyAntiCheat Runtime*，Steam 与 FEX 位于虚拟机边界的同一侧 | 此处所有内容均基于这些版本测量 |
 | 主机内存调优（`scripts/host-tune.sh`，Asahi，16 GB） | 16 GB 下，约 8 GB 虚拟机加 GPU 缓冲时主机内存耗尽；zswap/zram/水位设置可避免 OOM killer |
@@ -76,7 +76,7 @@
 
 ```sh
 sudo dnf install steam muvm fex-emu && steam          # 基础安装，登录，安装 VRChat，启动一次
-scripts/build-fex.sh                                  # 将 StonkGuy/FEX 标签 eac-2611.2 克隆并构建到 work/FEX
+scripts/build-fex.sh                                  # 将 StonkGuy/FEX 标签 eac-2611.3 克隆并构建到 work/FEX
 scripts/vm/install-overlay.sh
 (cd work/FEX/eac-tests/ptrace-inject && ./build.sh clang)
 scripts/vm/run-test-in-vm.sh work/FEX/eac-tests/ptrace-inject/ptrace_inject_test   # 必须输出 RESULT: PASS

@@ -6,7 +6,7 @@ Fifty-three patches against **FEX-Emu 2611.1** (base commit `4f9c1f1`; until `ea
 grouped here by what they are for.
 
 **Where the code lives.** Each patch is one commit on branch `eac-2611` of [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) (release tag
-`eac-2611.1`), and every test named below is in that branch's
+`eac-2611.3`), and every test named below is in that branch's
 [`eac-tests/`](https://github.com/StonkGuy/FEX/tree/eac-2611/eac-tests). `patches/` here is a generated snapshot of
 those commits; send changes to the fork.
 
@@ -437,7 +437,7 @@ reference, InstCountCI (108/108), and a live VRChat session (EAC session, world 
 
 ## Applying
 
-`scripts/build-fex.sh` clones `StonkGuy/FEX` at the pinned tag (`eac-2611.1`, where the series is already applied); it is idempotent (re-running on an already
+`scripts/build-fex.sh` clones `StonkGuy/FEX` at the pinned tag (`eac-2611.3`, where the series is already applied); it is idempotent (re-running on an already
 patched tree is a no-op). See the Quick start in the [README](../README.md).
 
 ## Fork it

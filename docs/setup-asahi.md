@@ -46,7 +46,7 @@ In Steam:
 ## 3. Build the patched FEX
 
 ```sh
-scripts/build-fex.sh            # clones StonkGuy/FEX at tag eac-2611.2 (FEX-2611.1 4f9c1f1 + the patches) into work/FEX, builds Release
+scripts/build-fex.sh            # clones StonkGuy/FEX at tag eac-2611.3 (FEX-2611.1 4f9c1f1 + the patches) into work/FEX, builds Release
 scripts/vm/install-overlay.sh   # copies the binary to ~/.local/share/vrchat-fex-eac/fex/FEX
 ```
 
