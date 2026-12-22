@@ -1,7 +1,8 @@
 # Status
 
-Last updated 2026-10-08. VRChat on Apple M2 / Asahi, patched FEX 2610 (developed on 2609.1). This is a one-game, one-machine proof of
-concept — read "works" and "open" accordingly. The Works/Known limits below are the Asahi measurements; the macOS result
+Measurements from October 2026: VRChat on Apple M2 / Asahi, patched FEX 2610 (developed on 2609.1). The series has since moved to
+FEX-2611.1 (tag `eac-2611.3`); the figures below were not re-measured on it, and [patches.md](patches.md) lists what changed.
+This is a proof of concept on one machine — read "works" and "open" accordingly. The Works/Known limits below are the Asahi measurements; the macOS result
 (M2 MacBook Air, macOS 27, steamac libkrun guest: EAC `301`, Session Begin, world entry; about 29-44 fps on the Vulkan
 path and 76-78 fps on the fork's DXMT path) is in [macos-port.md](macos-port.md).
 
@@ -52,4 +53,7 @@ path and 76-78 fps on the fork's DXMT path) is in [macos-port.md](macos-port.md)
 * `scripts/vm/realism.sh` (plausible DMI/PCI/PID 1/hostname) stays optional. The CPUID/hypervisor axis is not needed:
   sessions with the hypervisor bit set and the `FEXIFEXIEMU` vendor visible completed `Launcher finished with: 301 …` 48
   times. The layer may be useful for other games whose anti-cheat inspects the machine's hardware identity.
-* Only VRChat has been tested. Other EAC titles use the same launcher/client machinery but may add their own checks.
+* VRChat is the only Easy Anti-Cheat game verified end to end. Mini Royale's EAC launcher completes, but the game was not
+  played past its account prompt. THE FINALS, which uses other protection, plays on the macOS setup
+  ([macos-port.md](macos-port.md#the-finals)). Other EAC titles use the same launcher/client machinery but may add their
+  own checks.

@@ -1,10 +1,10 @@
 # Other platforms
 
-The emulator patches only need **FEX-Emu 2610 on aarch64 Linux** with a kernel that allows the usual `ptrace`
+The emulator patches only need **the FEX-Emu release the series is pinned to (now 2611.1) on aarch64 Linux** with a kernel that allows the usual `ptrace`
 between a process and its child (`kernel.yama.ptrace_scope` ≤ 1 is fine for a parent tracing its own child). They are
 not Asahi-specific. Everything else in this repository (muvm scripts, host tuning) is.
 
-**Two configurations have actually been run: VRChat on an Apple M2 under Fedora Asahi Remix 44 (muvm, FEX-2610), and on an Apple M2 MacBook Air under macOS 27 (steamac libkrun guest, FEX-2610).** Every other host below is untried — the rows say what is *expected*, not what was measured.
+**Two configurations were run for the measurements here (October 2026): VRChat on an Apple M2 under Fedora Asahi Remix 44 (muvm, FEX-2610), and on an Apple M2 MacBook Air under macOS 27 (steamac libkrun guest, FEX-2610).** Every other host below is untried by this project — the rows say what is *expected*, not what was measured.
 
 | Platform | Status here | Notes |
 |---|---|---|
