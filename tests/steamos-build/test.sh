@@ -13,17 +13,17 @@ case "$1" in
 clone) for target do :; done; mkdir -p "$target/.git"; : > "$MOCK_TAG_FILE";;
 fetch)
   case "$*" in
-    *refs/tags/eac-2611.8:refs/tags/eac-2611.8*) : > "$MOCK_TAG_FILE";;
+    *refs/tags/eac-2611.9:refs/tags/eac-2611.9*) : > "$MOCK_TAG_FILE";;
   esac;;
 cat-file) [ -f "$MOCK_TAG_FILE" ];;
 diff) [ "${MOCK_DIRTY:-0}" = 0 ];;
 rev-parse)
   if [ "$2" = HEAD ]; then
-    echo "${MOCK_HEAD:-0f4058c64076c1f3dc972a12567602b2edebb7ac}"
+    echo "${MOCK_HEAD:-40da0e2643c371c6306b2a6f5ce45e3941050a4c}"
   elif [ "$2" = --short ]; then
     echo oldhead
   elif [ -f "$MOCK_TAG_FILE" ]; then
-    echo 0f4058c64076c1f3dc972a12567602b2edebb7ac
+    echo 40da0e2643c371c6306b2a6f5ce45e3941050a4c
   else
     exit 128
   fi;;
@@ -42,7 +42,7 @@ chmod +x "$d/bin/"*
 unset JOBS MOCK_HEAD MOCK_DIRTY
 export PATH="$d/bin:$PATH" WORK="$d/work with spaces" MOCK_LOG="$d/commands" MOCK_TAG_FILE="$d/has-tag"
 sh "$SCRIPT" > "$d/out" 2>&1 || { cat "$d/out"; exit 1; }
-grep -q '^git <clone> <--depth> <1> <--branch> <eac-2611.8>' "$MOCK_LOG"
+grep -q '^git <clone> <--depth> <1> <--branch> <eac-2611.9>' "$MOCK_LOG"
 if grep -q '<--recurse-submodules>' "$MOCK_LOG"; then echo 'FAIL clone used --recurse-submodules' >&2; exit 1; fi
 echo 'ok   clone fetches only the pinned tag without unused submodules'
 grep -q '^git <submodule> <update> <--init> <--recursive> <--depth> <1> <--> <Source/Common/cpp-optparse> <External/fmt> <External/drm-headers> <External/xxhash> <External/jemalloc_glibc> <External/range-v3> <External/unordered_dense> <External/rpmalloc>$' "$MOCK_LOG"
@@ -62,8 +62,8 @@ echo 'ok   reuses an existing checkout and respects JOBS'
 : > "$MOCK_LOG"
 rm -f "$MOCK_TAG_FILE"
 MOCK_HEAD=old-clean-checkout sh "$SCRIPT" > "$d/out" 2>&1 || { cat "$d/out"; exit 1; }
-grep -q '^git <fetch> <--depth> <1> <origin> <refs/tags/eac-2611.8:refs/tags/eac-2611.8>$' "$MOCK_LOG"
-grep -q '^git <checkout> <-q> <eac-2611.8>$' "$MOCK_LOG"
+grep -q '^git <fetch> <--depth> <1> <origin> <refs/tags/eac-2611.9:refs/tags/eac-2611.9>$' "$MOCK_LOG"
+grep -q '^git <checkout> <-q> <eac-2611.9>$' "$MOCK_LOG"
 grep -q '^git <submodule> <update>.*<Source/Common/cpp-optparse>.*<External/rpmalloc>$' "$MOCK_LOG"
 echo 'ok   clean checkout migration fetches the pinned tag and uses selected dependencies'
 : > "$MOCK_LOG"

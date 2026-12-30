@@ -1,0 +1,45 @@
+From 40aad9d5992ca57f49c53d898eb06a8be9be3519 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:25:14 +0100
+Subject: [PATCH] LinuxSyscalls: do not read past the end of a file when
+ looking for an ELF header
+
+With the disk cache or code caching on (always in assertions builds), a new
+file mapping at offset 0 was compared with the ELF magic through the mapping.
+If the file is empty that read raises SIGBUS, in FEX and with the VMA lock
+held: the guest gets a signal it did not cause, and the signal frame setup
+takes the same lock again. Limit the check to the size of the file.
+
+Test: eac-tests/mmap-empty-file. eac-tests/ptrace-sigbus also covers it in an
+assertions build.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp    | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 3883d24..a995b3d 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -1004,8 +1004,10 @@ SyscallHandler::TrackMmapResult SyscallHandler::TrackMmap(FEXCore::Core::Interna
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+         CheckForElfFile = true;
+ #endif
++        // A mapping may be longer than its file: reading a page past the end raises SIGBUS.
++        const std::span HeaderData {reinterpret_cast<std::byte*>(addr), std::min<size_t>(length, buf.st_size)};
+         if (CheckForElfFile) {
+-          auto ELFResult = ReadELFHeaders(fd, std::span {reinterpret_cast<std::byte*>(addr), length});
++          auto ELFResult = ReadELFHeaders(fd, HeaderData);
+           Resource->ProgramHeaders = std::move(ELFResult.ProgramHeaders);
+           Resource->MappedFile->Relocations = std::move(ELFResult.Relocations);
+           Resource->RequiresDelayedCacheLoad = ELFResult.HasCodeRelocations;
+@@ -1041,7 +1043,7 @@ SyscallHandler::TrackMmapResult SyscallHandler::TrackMmap(FEXCore::Core::Interna
+           LOGMAN_THROW_A_FMT(Resource->ProgramHeaders.empty() || offset == 0, "Expected file offset 0 for the first mapping of an ELF "
+                                                                               "file");
+         } else if (CheckForElfFileDiskCache) {
+-          auto ELFResult = ReadELFHeaders(fd, std::span {reinterpret_cast<std::byte*>(addr), length});
++          auto ELFResult = ReadELFHeaders(fd, HeaderData);
+           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename, &ELFResult.BuildID);
+         } else {
+           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename);

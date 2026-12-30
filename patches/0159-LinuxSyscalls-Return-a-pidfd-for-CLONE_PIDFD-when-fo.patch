@@ -1,0 +1,168 @@
+From 4aa5d8e711106e8511855ede465d86feea60e24f Mon Sep 17 00:00:00 2001
+From: erenaksoy <17029657+erenaksoy@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:18:09 +0300
+Subject: [PATCH] LinuxSyscalls: Return a pidfd for CLONE_PIDFD when forking
+
+CloneFork dropped CLONE_PIDFD, so clone and clone3 succeeded without ever writing the pidfd. Pass the flag to the kernel together with the guest's pidfd pointer.
+
+The 64-bit clone handler also passed a null pidfd pointer; use parent_tid, like the 32-bit one does.
+
+Qt 6 detects pidfd support through waitid and then used the uninitialized value, so QProcess never saw its child's output or exit.
+
+(cherry picked from commit deb3de35ec6ae25ca0bfd54605f949bca598c57b)
+---
+ .../LinuxSyscalls/Syscalls/Thread.cpp         | 11 ++-
+ .../LinuxSyscalls/x64/Thread.cpp              |  4 +-
+ .../tests/syscalls/clone_pidfd.cpp            | 85 +++++++++++++++++++
+ 3 files changed, 94 insertions(+), 6 deletions(-)
+ create mode 100644 unittests/FEXLinuxTests/tests/syscalls/clone_pidfd.cpp
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+index eaecd0a..5da339f 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -261,8 +261,10 @@ uint64_t HandleNewClone(FEX::HLE::ThreadStateObject* Thread, FEXCore::Context::C
+   return Thread->StatusCode;
+ }
+ 
+-static int CloneFork(uint32_t flags, uint64_t exit_signal) {
+-  return ::syscall(SYSCALL_DEF(clone), (flags & (CLONE_FS | CLONE_FILES)) | exit_signal, nullptr, nullptr, nullptr, nullptr);
++static int CloneFork(uint32_t flags, uint64_t exit_signal, int* pidfd) {
++  // With CLONE_PIDFD the kernel writes the pidfd to the parent_tid argument. CLONE_PARENT_SETTID is emulated by the caller, so there is no
++  // conflict over that argument.
++  return ::syscall(SYSCALL_DEF(clone), (flags & (CLONE_FS | CLONE_FILES | CLONE_PIDFD)) | exit_signal, nullptr, pidfd, nullptr, nullptr);
+ }
+ 
+ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
+@@ -271,6 +273,7 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
+   const uint64_t stack_size = args->args.stack_size;
+   auto parent_tid = reinterpret_cast<pid_t*>(args->args.parent_tid);
+   auto child_tid = reinterpret_cast<pid_t*>(args->args.child_tid);
++  auto pidfd = reinterpret_cast<int*>(args->args.pidfd);
+   auto tls = reinterpret_cast<void*>(args->args.tls);
+   const uint64_t exit_signal = args->args.exit_signal;
+ 
+@@ -299,7 +302,7 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
+ 
+     // XXX: We don't currently support a real `vfork` as it causes problems.
+     // Currently behaves like a fork (with wait after the fact), which isn't correct. Need to find where the problem is
+-    Result = CloneFork(flags, exit_signal);
++    Result = CloneFork(flags, exit_signal, pidfd);
+ 
+     if (Result == 0) {
+       // Close the read end of the pipe.
+@@ -310,7 +313,7 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
+       close(VForkFDs[1]);
+     }
+   } else {
+-    Result = CloneFork(flags, exit_signal);
++    Result = CloneFork(flags, exit_signal, pidfd);
+   }
+   const bool IsChild = Result == 0;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp
+index 1c62131..61c4457 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Thread.cpp
+@@ -279,8 +279,8 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
+         .args =
+           {
+ 
+-            .flags = flags & ~CSIGNAL, // This no longer contains CSIGNAL
+-            .pidfd = 0,                // For clone, pidfd is duplicated here
++            .flags = flags & ~CSIGNAL,                        // This no longer contains CSIGNAL
++            .pidfd = reinterpret_cast<uint64_t>(parent_tid), // For clone, pidfd is duplicated here
+             .child_tid = reinterpret_cast<uint64_t>(child_tid),
+             .parent_tid = reinterpret_cast<uint64_t>(parent_tid),
+             .exit_signal = flags & CSIGNAL,
+diff --git a/unittests/FEXLinuxTests/tests/syscalls/clone_pidfd.cpp b/unittests/FEXLinuxTests/tests/syscalls/clone_pidfd.cpp
+new file mode 100644
+index 0000000..c180ae8
+--- /dev/null
++++ b/unittests/FEXLinuxTests/tests/syscalls/clone_pidfd.cpp
+@@ -0,0 +1,85 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cerrno>
++#include <csignal>
++#include <cstdint>
++#include <sched.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#ifndef CLONE_PIDFD
++#define CLONE_PIDFD 0x00001000
++#endif
++
++namespace {
++struct CloneArgs {
++  uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
++};
++
++constexpr int CHILD_STATUS = 7;
++
++long Clone(uint64_t Flags, int* PidFD) {
++  const long Result = ::syscall(SYS_clone, Flags | CLONE_PIDFD | SIGCHLD, nullptr, PidFD, nullptr, nullptr);
++  if (Result == 0) {
++    _exit(CHILD_STATUS);
++  }
++  return Result;
++}
++
++long Clone3(uint64_t Flags, int* PidFD, pid_t* ParentTID) {
++  CloneArgs Args {};
++  Args.flags = Flags | CLONE_PIDFD;
++  Args.pidfd = reinterpret_cast<uintptr_t>(PidFD);
++  Args.parent_tid = reinterpret_cast<uintptr_t>(ParentTID);
++  Args.exit_signal = SIGCHLD;
++  const long Result = ::syscall(SYS_clone3, &Args, sizeof(Args));
++  if (Result == 0) {
++    _exit(CHILD_STATUS);
++  }
++  return Result;
++}
++
++// The pidfd must refer to the child: waiting on it returns that child's pid and status.
++void CheckPidFD(long Child, int PidFD) {
++  REQUIRE(Child > 0);
++  REQUIRE(PidFD >= 0);
++
++  siginfo_t Info {};
++  int Result;
++  do {
++    Result = ::waitid(static_cast<idtype_t>(3 /* P_PIDFD */), PidFD, &Info, WEXITED);
++  } while (Result == -1 && errno == EINTR);
++
++  REQUIRE(Result == 0);
++  CHECK(Info.si_pid == Child);
++  CHECK(Info.si_status == CHILD_STATUS);
++  ::close(PidFD);
++}
++} // namespace
++
++TEST_CASE("clone - CLONE_PIDFD") {
++  int PidFD = -1;
++  const long Child = Clone(0, &PidFD);
++  CheckPidFD(Child, PidFD);
++}
++
++TEST_CASE("clone - CLONE_PIDFD | CLONE_VFORK") {
++  int PidFD = -1;
++  const long Child = Clone(CLONE_VFORK, &PidFD);
++  CheckPidFD(Child, PidFD);
++}
++
++TEST_CASE("clone3 - CLONE_PIDFD") {
++  int PidFD = -1;
++  const long Child = Clone3(0, &PidFD, nullptr);
++  CheckPidFD(Child, PidFD);
++}
++
++TEST_CASE("clone3 - CLONE_PIDFD | CLONE_PARENT_SETTID") {
++  int PidFD = -1;
++  pid_t ParentTID = -1;
++  const long Child = Clone3(CLONE_PARENT_SETTID, &PidFD, &ParentTID);
++  CHECK(ParentTID == Child);
++  CheckPidFD(Child, PidFD);
++}

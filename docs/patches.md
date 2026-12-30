@@ -1,12 +1,12 @@
 # The patch series
 
-138 source commits against **FEX-Emu 2611.1** (base commit `4f9c1f1`; fifty-three in `eac-2611.1`, the rest in `eac-2611.2` to `eac-2611.8`, see L; until `eac-2610.5` the series was on FEX-2610 `14c9268`). 0001–0010 were developed and measured on 2609.1
+144 source commits against **FEX-Emu 2611.1** (base commit `4f9c1f1`; fifty-three in `eac-2611.1`, the rest in `eac-2611.2` to `eac-2611.9`, see L; until `eac-2610.5` the series was on FEX-2610 `14c9268`). 0001–0010 were developed and measured on 2609.1
 (`9fbdc00`) and rebase onto 2610 with no code changes; 0011–0020 were written against 2610; 0022–0026 on top of 0001–0020
 (`0021` is withdrawn, see below); 0033 and 0035 were added on top of 0026, 0036–0039 and 0041–0053 (group H) in `eac-2610.3`, 0054–0070 (group I) in `eac-2610.4`, and 0071 (group J) in `eac-2610.5`; `eac-2611.1` rebased the series onto FEX-2611.1 and left out five patches that it provides (K). They are not all the same kind of thing, so they are
 grouped here by what they are for.
 
 **Where the code lives.** Each patch is one commit on branch `eac-2611` of [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) (release tag
-`eac-2611.8`), and every test named below is in that branch's
+`eac-2611.9`), and every test named below is in that branch's
 [`eac-tests/`](https://github.com/StonkGuy/FEX/tree/eac-2611/eac-tests). `patches/` here is a generated snapshot of
 those commits; send changes to the fork.
 
@@ -429,14 +429,14 @@ reference, InstCountCI (108/108), and a live VRChat session (EAC session, world 
 - **Adapted:** 0004, 0011 and 0042 (text only; 0011's `CPUIDFault` moved with upstream's thread state), 0055 (to
   upstream's larger fault record), 0060 and 0065 (merged with upstream's partial-instruction fault decoding).
 - **Disk cache:** 0056 is the fork's format version, starting at revision 1 on upstream version 43 (`33067`) in
-  `eac-2611.1` and now revision 7 (`34603`) in `eac-2611.8`; the earlier `eac-2610` revisions 0057, 0062 and 0068
+  `eac-2611.1` and now revision 8 (`34859`) in `eac-2611.9`; the earlier `eac-2610` revisions 0057, 0062 and 0068
   were folded into it. A cache written by an older revision or an `eac-2610` build is not reused.
 - **InstCountCI:** 0058, 0063 and 0069 are replaced by 0072 and 0073, regenerated on an Arm64 runner: POPF and POP SS
   take three more instructions, MOV from FS/GS one more (0054, 0055).
 - FEX-2611 itself reports more CPU features to the guest (for example BF16, AVX-NE-CONVERT, SHA512, SERIALIZE), which
   an anti-cheat fingerprint may notice.
 
-## L. Performance and follow-up fixes (`eac-2611.2` to `eac-2611.8`)
+## L. Performance and follow-up fixes (`eac-2611.2` to `eac-2611.9`)
 
 The commits after 0073, numbered in commit order. Apart from the items marked *fix*, they change speed, not behaviour,
 and apply to any program; the frame rates were only measured in VRChat.
@@ -454,13 +454,17 @@ and apply to any program; the frame rates were only measured in VRChat.
   `epoll` and path handling.
 - **`eac-2611.8`** — a short path for syscalls that need no emulation. It is not taken while a seccomp filter is
   active, the process is traced, or Syscall User Dispatch would trap the call.
+- **`eac-2611.9`** — threads that reach the same new code together compile it once instead of once each (0160, adapted from
+  jgoyvaerts). *Fix:* the pidfd of `CLONE_PIDFD` on fork (0159, by erenaksoy; 0164), CPUID's inputs with
+  `EnableCPUIDFaulting` (0161), and a crash when a program maps an empty file while the disk cache is on (0163).
 
 Checked in CI (`eac-tests` on Arm64 and natively on x86-64, ASM tests, InstCountCI). `eac-2611.8` also ran in the SteamOS guest
-on an M2: EAC `301` and six VRChat worlds on the desktop, one in VR.
+on an M2: EAC `301` and six VRChat worlds on the desktop, one in VR. `eac-2611.9` ran there twice in one world, on the desktop:
+EAC session accepted, clean exit.
 
 ## Applying
 
-`scripts/build-fex.sh` clones `StonkGuy/FEX` at the pinned tag (`eac-2611.8`, where the series is already applied); it is idempotent (re-running on an already
+`scripts/build-fex.sh` clones `StonkGuy/FEX` at the pinned tag (`eac-2611.9`, where the series is already applied); it is idempotent (re-running on an already
 patched tree is a no-op). See the Quick start in the [README](../README.md).
 
 ## Fork it
