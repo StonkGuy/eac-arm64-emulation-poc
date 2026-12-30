@@ -1,0 +1,73 @@
+From 274176eaee07cad9fe3d849a61905ecda53b2beb Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:16:59 +0100
+Subject: [PATCH] SignalDelegator: preserve host SP on rt_sigreturn when
+ interrupted anywhere in Dispatcher
+
+A nested signal taken in Dispatcher::GuestSignal_SIGTRAP/SIGILL/SIGSEGV or FillStaticRegs did not set CONTEXT_FLAG_INJIT or CONTEXT_FLAG_DISPATCH_EXIT, so Restore*Frame_* reset host SP to ReturningStackLocation and clobbered outer signal ContextBackup or thunk callback frames. Record CONTEXT_FLAG_IN_DISPATCHER whenever IsAddressInDispatcher(EntryPC) and exempt it from the SP reset without forcing re-dispatch.
+---
+ Source/Tools/LinuxEmulation/ArchHelpers/MContext.h       | 1 +
+ .../LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp     | 3 +++
+ .../SignalDelegator/GuestFramesManagement.cpp            | 9 ++++++---
+ 3 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+index c29ec0c..b6bb81f 100644
+--- a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
++++ b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+@@ -23,6 +23,7 @@ enum ContextFlags : uint32_t {
+   CONTEXT_FLAG_SYSCALLINFO_CLEARED = (1U << 1), ///< the guest handler was entered from the C++ half of a syscall: ClearedSyscallInfo is its InSyscallInfo
+   CONTEXT_FLAG_DISPATCH_EXIT = (1U << 2),       ///< interrupted at FastLookupExit / dispatcher entry: rt_sigreturn must re-dispatch via AbsoluteLoopTopAddressFillSRA
+   CONTEXT_FLAG_DISPATCH_SINGLE_INST = (1U << 3), ///< interrupted during single-step dispatch: preserve x1 = 1 on re-dispatch if RIP unchanged
++  CONTEXT_FLAG_IN_DISPATCHER = (1U << 4),        ///< interrupted inside Dispatcher code: preserve host SP on rt_sigreturn rather than resetting to ReturningStackLocation
+ };
+ 
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index ad33c0c..91784c1 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -429,6 +429,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+   if (FromSingleStepDispatch) {
+     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST;
+   }
++  if (IsAddressInDispatcher(EntryPC)) {
++    ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_IN_DISPATCHER;
++  }
+   if (IsTrapSignal && ThreadObject->SignalInfo.HasTrapSavedHostMask) {
+     ContextBackup->sa_mask = ThreadObject->SignalInfo.TrapSavedHostMask;
+     ThreadObject->SignalInfo.HasTrapSavedHostMask = false;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index 85ec66c..cb8f77e 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -187,7 +187,8 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+     // and the host stack overflows after a few thousand signals.
+     if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
+-                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT |
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_IN_DISPATCHER))) {
+       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+     }
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+@@ -277,7 +278,8 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+     // and the host stack overflows after a few thousand signals.
+     if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
+-                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT |
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_IN_DISPATCHER))) {
+       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+     }
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+@@ -369,7 +371,8 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
+     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+     // and the host stack overflows after a few thousand signals.
+     if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
+-                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT |
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_IN_DISPATCHER))) {
+       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+     }
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);

@@ -1,0 +1,220 @@
+From ccad7652b866b4109896e062d33294927de5214d Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:51:00 +0100
+Subject: [PATCH] SignalDelegator: serialize signal frame setup/teardown and
+ synchronous trap delivery
+
+Fixes the pre-existing signal-race (FEX_NEEDSSECCOMP=1) concurrency bug in three parts:
+
+1. Mask all non-required maskable signals in HostAction.sa_mask across SignalHandlerThunk so async signals cannot preempt HandleDispatcherGuestSignal/SetupFrame_* or HandleSIGILL/RestoreThreadState/RestoreFrame_* while rt_sigreturn still restores the guest-exact uc_sigmask. Refresh already-installed host thunks under GuestDelegatorMutex -> HostDelegatorMutex (matching CheckXIDHandler lock order) whenever UpdateRequiredSignalsMask updates RequiredSignalsMask.
+2. Add SignalDelegator::QueueSynchronousTrapSignal for SeccompEmulator::QueueTrapSignal: after PrepareForcedGuestSignal, mask non-required signals except the trap signal while publishing SeccompTrapRIP and queueing rt_tgsigqueueinfo, preserve the pre-trap host mask in TrapSavedHostMask for HandleDispatcherGuestSignal's ContextBackup->sa_mask (so RestoreThreadState restores the pre-trap mask rather than TrapMask), and restore SavedHostMask on fallthrough.
+3. Fix HandleDispatcherGuestSignal's trap host-SP rewind check to test explicitly whether the interrupted SP lies inside [AltStackPtr, AltStackPtr + SIGSTKSZ * 16), handling altstacks mapped above ReturningStackLocation/JITStackSP.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ .../LinuxSyscalls/Seccomp/SeccompEmulator.cpp |  9 +-
+ .../LinuxSyscalls/SignalDelegator.cpp         | 93 +++++++++++++++----
+ .../LinuxSyscalls/SignalDelegator.h           |  4 +
+ .../LinuxSyscalls/ThreadManager.h             |  3 +
+ 4 files changed, 83 insertions(+), 26 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
+index 4c135cc..73d9bcd 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
+@@ -341,12 +341,7 @@ void SeccompEmulator::QueueTrapSignal(FEX::HLE::ThreadStateObject* Thread, int C
+   Info.si_syscall = SyscallNumber;
+   Info.si_arch = Arch;
+ 
+-  Thread->SeccompTrapRIP = PostSyscallRIP;
+-
+-  // Linux raises the trap with force_sig_info(): a SIGSYS the thread blocks or ignores is reset to SIG_DFL and
+-  // unblocked, so the process dies from it rather than continuing with the signal pending.
+-  SignalDelegation->PrepareForcedGuestSignal(Thread, SIGSYS);
+-  SignalDelegation->QueueSignal(::getpid(), ::gettid(), SIGSYS, &Info, true);
++  SignalDelegation->QueueSynchronousTrapSignal(Thread, SIGSYS, &Info, PostSyscallRIP);
+ }
+ 
+ void SeccompEmulator::ForceExitSignal(FEX::HLE::ThreadStateObject* Thread, int Signal) {
+@@ -513,7 +508,7 @@ SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JIT
+     QueueTrapSignal(Thread, 1 /* SYS_SECCOMP */, DataMasked, PostSyscallRIP, Args->Argument[0], Arch);
+ 
+     // A trapped syscall is never executed: the kernel skips it after syscall_rollback(), which leaves the syscall number
+-    // in RAX. Normally the guest handler has already run inside QueueSignal and its rt_sigreturn does not come back here;
++    // in RAX. Normally the guest handler has already run inside QueueSynchronousTrapSignal and its rt_sigreturn does not come back here;
+     // this return covers a SIGSYS that could not be delivered synchronously (a signal-deferring section).
+     return {true, Args->Argument[0]};
+   }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index eeb64a0..87efe1a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -387,12 +387,19 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+       --Thread->CurrentFrame->SignalHandlerRefCounter;
+     }
+     const uint64_t Level = ThreadObject->JITStackSP ? ThreadObject->JITStackSP : Thread->CurrentFrame->ReturningStackLocation;
+-    if (Level > ArchHelpers::Context::GetSp(ucontext)) {
++    const uint64_t CurSP = ArchHelpers::Context::GetSp(ucontext);
++    const uint64_t AltBase = reinterpret_cast<uint64_t>(ThreadObject->SignalInfo.AltStackPtr);
++    const bool OnAltStack = AltBase != 0 && CurSP >= AltBase && CurSP < AltBase + static_cast<uint64_t>(SIGSTKSZ) * 16;
++    if (OnAltStack || Level > CurSP) {
+       ArchHelpers::Context::SetSp(ucontext, Level);
+     }
+   }
+ 
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
++  if (IsTrapSignal && ThreadObject->SignalInfo.HasTrapSavedHostMask) {
++    ContextBackup->sa_mask = ThreadObject->SignalInfo.TrapSavedHostMask;
++    ThreadObject->SignalInfo.HasTrapSavedHostMask = false;
++  }
+   // Remember the guest-visible mask of the interrupted code: rt_sigreturn puts it back (SignalMaskFix).
+   // Matches Linux sigmask_to_save(): if waking from rt_sigsuspend, consume TIF_RESTORE_SIGMASK so the frame
+   // saves the pre-suspend mask and handler uc_sigmask edits survive rt_sigsuspend return.
+@@ -1015,11 +1022,11 @@ bool SignalDelegator::UpdateHostThunk(int Signal) {
+   SignalHandler.HostAction.restorer = sigrestore;
+ #endif
+ 
+-  // Walk the signals we have that are required and make sure to remove it from the mask
+-  // This'll likely be SIGILL, SIGBUS, SIG63
+-
+-  // If the guest has masked some signals then we need to also mask those signals
+-  SignalHandler.HostAction.sa_mask = SignalHandler.GuestAction.sa_mask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
++  // Mask all non-required maskable signals across SignalHandlerThunk execution so async signals cannot preempt
++  // host signal frame setup/teardown. Keep Required signals (e.g. SIGILL, SIGSEGV, SIGBUS, SIGTRAP, SIG63) unmasked;
++  // rt_sigreturn restores the guest-exact uc_sigmask prepared by HandleGuestSignal or RestoreThreadState.
++  SignalHandler.HostAction.sa_mask =
++    ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) | RequiredSignalsMask.load(std::memory_order_relaxed));
+ 
+   // Check for SIG_IGN
+   if (SignalHandler.GuestAction.sigaction_handler.handler == SIG_IGN && HostHandlers[Signal].Required.load(std::memory_order_relaxed) == false) {
+@@ -1120,6 +1127,43 @@ void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t*
+   }
+ }
+ 
++void SignalDelegator::QueueSynchronousTrapSignal(FEX::HLE::ThreadStateObject* Thread, int Signal, siginfo_t* Info, uint64_t PostSyscallRIP) {
++  // Linux raises the trap with force_sig_info(): a SIGSYS the thread blocks or ignores is reset to SIG_DFL and
++  // unblocked, so the process dies from it rather than continuing with the signal pending.
++  PrepareForcedGuestSignal(Thread, Signal);
++
++  // Block all non-required maskable signals except `Signal` while publishing SeccompTrapRIP and queueing the trap so an
++  // async signal cannot arrive first and race with trap delivery.
++  const uint64_t SignalMask = 1ULL << (Signal - 1);
++  const uint64_t TrapMask =
++    ~(SignalMask | (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) | RequiredSignalsMask.load(std::memory_order_relaxed));
++  uint64_t SavedHostMask {};
++  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &TrapMask, &SavedHostMask, 8);
++
++  Thread->SeccompTrapRIP = PostSyscallRIP;
++  Thread->SignalInfo.TrapSavedHostMask = SavedHostMask & ~SignalMask;
++  Thread->SignalInfo.HasTrapSavedHostMask = true;
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++
++  bool WasIgnored {};
++  SignalHandler& SignalHandler = HostHandlers[Signal];
++  if (SignalHandler.GuestAction.sigaction_handler.handler == SIG_IGN && !SignalHandler.Required.load(std::memory_order_relaxed)) {
++    ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.OldAction, nullptr, 8);
++    WasIgnored = true;
++  }
++
++  ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), ::getpid(), FHU::Syscalls::gettid(), Signal, Info);
++
++  // Reached only if rt_tgsigqueueinfo returned without dispatching into HandleDispatcherGuestSignal.
++  if (WasIgnored) {
++    ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.HostAction, nullptr, 8);
++  }
++  Thread->SignalInfo.HasTrapSavedHostMask = false;
++  Thread->SeccompTrapRIP = 0;
++  Thread->SignalInfo.CurrentHostSignalMaskValid = false;
++  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &SavedHostMask, nullptr, 8);
++}
++
+ void SignalDelegator::PrepareForcedGuestSignal(FEX::HLE::ThreadStateObject* Thread, int Signal) {
+   const uint64_t SignalMask = 1ULL << (Signal - 1);
+   const bool Blocked = Thread->SignalInfo.CurrentSignalMask.Val & SignalMask;
+@@ -1349,30 +1393,41 @@ void SignalDelegator::ReleaseDeferredTLSState(FEX::HLE::ThreadStateObject* Threa
+ }
+ 
+ void SignalDelegator::UpdateRequiredSignalsMask(int Signal, bool Required) {
+-  if (Signal >= 1 && Signal <= static_cast<int>(MAX_SIGNALS)) {
++  if (Signal >= 1 && Signal <= static_cast<int>(MAX_SIGNALS) && Signal != SIGKILL && Signal != SIGSTOP) {
+     const uint64_t Bit = 1ULL << (Signal - 1);
+-    uint64_t Mask = RequiredSignalsMask.load(std::memory_order_relaxed);
+-    Mask = Required ? (Mask | Bit) : (Mask & ~Bit);
+-    RequiredSignalsMask.store(Mask, std::memory_order_relaxed);
++    const uint64_t OldMask = RequiredSignalsMask.load(std::memory_order_relaxed);
++    const uint64_t NewMask = Required ? (OldMask | Bit) : (OldMask & ~Bit);
++    if (NewMask != OldMask) {
++      RequiredSignalsMask.store(NewMask, std::memory_order_relaxed);
++      // Refresh already-installed host thunks so none of them mask a newly-required signal.
++      for (int i = 1; i <= static_cast<int>(MAX_SIGNALS); ++i) {
++        if (i != Signal && i != SIGKILL && i != SIGSTOP && HostHandlers[i].Installed) {
++          UpdateHostThunk(i);
++        }
++      }
++    }
+   }
+ }
+ 
+ void SignalDelegator::FrontendRegisterHostSignalHandler(int Signal, bool Required) {
++  if (Signal < 0 || Signal > static_cast<int>(MAX_SIGNALS)) {
++    return;
++  }
++
+   // Linux signal handlers are per-process rather than per thread
+   // Multiple threads could be calling in to this
+-  std::lock_guard lk(HostDelegatorMutex);
+-  HostHandlers[Signal].Required = Required;
++  // Acquire GuestDelegatorMutex before HostDelegatorMutex to match CheckXIDHandler() lock order.
++  std::lock_guard lk(GuestDelegatorMutex);
++  std::lock_guard lk2(HostDelegatorMutex);
++  const bool WasRequired = HostHandlers[Signal].Required.exchange(Required, std::memory_order_relaxed);
+   UpdateRequiredSignalsMask(Signal, Required);
+-  InstallHostThunk(Signal);
++  if (!InstallHostThunk(Signal) && WasRequired != Required && Signal >= 1 && Signal != SIGKILL && Signal != SIGSTOP) {
++    UpdateHostThunk(Signal);
++  }
+ }
+ 
+ void SignalDelegator::FrontendRegisterFrontendHostSignalHandler(int Signal, bool Required) {
+-  // Linux signal handlers are per-process rather than per thread
+-  // Multiple threads could be calling in to this
+-  std::lock_guard lk(HostDelegatorMutex);
+-  HostHandlers[Signal].Required = Required;
+-  UpdateRequiredSignalsMask(Signal, Required);
+-  InstallHostThunk(Signal);
++  FrontendRegisterHostSignalHandler(Signal, Required);
+ }
+ 
+ void SignalDelegator::RegisterHostSignalHandlerForGuest(int Signal, FEX::HLE::HostSignalDelegatorFunctionForGuest Func) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 1721b7a..854f4b5 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -109,6 +109,10 @@ public:
+   void UninstallHostHandler(int Signal);
+   void QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* info, bool IgnoreMask);
+ 
++  // Prepare and synchronously queue a forced trap signal (e.g. SIGSYS for SECCOMP_RET_TRAP or SYS_USER_DISPATCH)
++  // while masking non-required asynchronous signals so they cannot preempt SeccompTrapRIP / frame setup.
++  void QueueSynchronousTrapSignal(FEX::HLE::ThreadStateObject* Thread, int Signal, siginfo_t* Info, uint64_t PostSyscallRIP);
++
+   // Prepare a signal that Linux forces on the current thread (force_sig_info_to_task() with HANDLER_CURRENT, e.g. the
+   // SIGSYS of a SECCOMP_RET_TRAP): when the guest blocks or ignores it, its disposition is reset to SIG_DFL and it is
+   // unblocked, so the default action is taken instead of the signal staying pending or being dropped.
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+index 606eab0..287e091 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+@@ -82,9 +82,12 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
+     FEX::HLE::GuestSAMask CurrentSignalMask {};
+     // Cached host kernel signal mask for eliding no-op rt_sigprocmask syscalls
+     uint64_t CurrentHostSignalMask {};
++    // Pre-trap host kernel signal mask saved across QueueSynchronousTrapSignal until HandleDispatcherGuestSignal consumes it.
++    uint64_t TrapSavedHostMask {};
+     bool CurrentHostSignalMaskValid {};
+     bool PendingSigSuspendRestore {};
+     bool HostReturnMaskInvalid {};
++    bool HasTrapSavedHostMask {};
+     // Deferred signal frame base index whose Top.SigMask must be overridden when DeferGuard exits.
+     size_t DeferredHostMaskOverrideBase {std::numeric_limits<size_t>::max()};
+     // The mask prior to a suspend

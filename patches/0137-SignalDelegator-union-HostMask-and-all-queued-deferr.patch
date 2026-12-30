@@ -1,0 +1,37 @@
+From 65fe6592ecef9447e19612a4bc37a5b76f4a96ce Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:16:38 +0100
+Subject: [PATCH] SignalDelegator: union HostMask and all queued deferred
+ frames in SyncHostSignalMaskDeferred
+
+Applying only GetNewSigMask(back().Signal) in the SyncHostSignalMaskDeferred retry loop unblocked guest-blocked HostMask signals and let two arriving signals ping-pong until DeferredSignalFrames hit capacity. Union HostMask with GetNewSigMask across all queued frames [0, ObservedCount) masked by ~RequiredMask, and reload RequiredSignalsMask fresh on GuestSigSuspend exit.
+---
+ .../LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp      | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index c8d67d3..ad33c0c 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -1675,7 +1675,11 @@ void SignalDelegator::SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Th
+         // which may have unblocked it. Immediately re-apply its blocked mask until no new frame arrives.
+         while (!Thread->SignalInfo.DeferredSignalFrames.empty()) {
+           const size_t ObservedCount = Thread->SignalInfo.DeferredSignalFrames.size();
+-          const uint64_t DeferredMask = GetNewSigMask(Thread->SignalInfo.DeferredSignalFrames.back().Signal);
++          uint64_t DeferredMask = HostMask;
++          for (size_t i = 0; i < ObservedCount; ++i) {
++            DeferredMask |= GetNewSigMask(Thread->SignalInfo.DeferredSignalFrames[i].Signal);
++          }
++          DeferredMask &= ~RequiredMask;
+           ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &DeferredMask, nullptr, 8);
+           std::atomic_signal_fence(std::memory_order_seq_cst);
+           Thread->SignalInfo.CurrentHostSignalMask = DeferredMask;
+@@ -1853,7 +1857,7 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
+     }
+     Thread->SignalInfo.PendingSigSuspendRestore = false;
+     Thread->SignalInfo.CurrentHostSignalMaskValid = false;
+-    SyncHostSignalMaskDeferred(Thread, RequiredMask, DeferredCountAtEntry, SignalMaskFix());
++    SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry, SignalMaskFix());
+   }
+   if (Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0 &&
+       Thread->SignalInfo.DeferredSignalFrames.empty()) {

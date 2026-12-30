@@ -1,0 +1,189 @@
+From 32078a2554b698f36d6220ef302f7247b2b72456 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:23:11 +0100
+Subject: [PATCH] LinuxSyscalls/VMA: fix GuestMremap ForceTSO cleanup at
+ NewAddress and gate GuestMprotect mirror invalidation
+
+---
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.h   |  2 +-
+ .../LinuxSyscalls/SyscallsSMCTracking.cpp     | 82 +++++++++++--------
+ 2 files changed, 50 insertions(+), 34 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index 63f2120..50511be 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -260,7 +260,7 @@ public:
+ 
+   VMATracking::VMATouchResult TrackMunmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length);
+   void TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags,
+-                   uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutTouchedForceTSO);
++                   uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutOldForceTSO, bool& OutNewForceTSO);
+   bool TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length);
+   VMATracking::SHMDeleteResult TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr);
+   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 1bc464e..c78067c 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -546,7 +546,8 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
+                                      size_t new_size, int flags, void* new_address) {
+   uint64_t Result {};
+   bool TouchedExecutable = false;
+-  bool TouchedForceTSO = false;
++  bool OldForceTSO = false;
++  bool NewForceTSO = false;
+   bool PendingResourceDeletion = false;
+ 
+   {
+@@ -562,7 +563,8 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
+         return Result;
+       }
+     }
+-    TrackMremap(Thread, reinterpret_cast<uint64_t>(old_address), old_size, new_size, flags, Result, TouchedExecutable, TouchedForceTSO);
++    TrackMremap(Thread, reinterpret_cast<uint64_t>(old_address), old_size, new_size, flags, Result, TouchedExecutable, OldForceTSO,
++                NewForceTSO);
+     if (!TouchedExecutable && VMATracking.HasPendingResourceDeletions()) {
+       VMATracking.FlushPendingResourceDeletions();
+     } else {
+@@ -576,9 +578,16 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
+   if (PendingResourceDeletion) {
+     FlushPendingVMAResources(Thread);
+   }
+-  if (TouchedForceTSO && old_size != 0) {
++  const bool RemoveOldForceTSO = OldForceTSO && old_size != 0;
++  const bool RemoveNewForceTSO = NewForceTSO && new_size != 0;
++  if (RemoveOldForceTSO || RemoveNewForceTSO) {
+     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
+-    CTX->RemoveForceTSOInformation(reinterpret_cast<uint64_t>(old_address), old_size);
++    if (RemoveOldForceTSO) {
++      CTX->RemoveForceTSOInformation(reinterpret_cast<uint64_t>(old_address), old_size);
++    }
++    if (RemoveNewForceTSO) {
++      CTX->RemoveForceTSOInformation(Result, new_size);
++    }
+   }
+   return Result;
+ }
+@@ -668,7 +677,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
+             --Entry;
+           }
+           for (; Entry != VMATracking.VMAs.end() && Entry->first < Top; ++Entry) {
+-            if (Entry->second.Prot.IsExecutable(ReReadImpliesExec) || Entry->second.Flags.Shared) {
++            if (Entry->second.Prot.IsExecutable(ReReadImpliesExec) || (ProtMapping.Writable && Entry->second.Flags.Shared)) {
+               TouchesExecOrShared = true;
+               break;
+             }
+@@ -727,29 +736,31 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
+         }
+       }
+ 
+-      auto Entry = VMATracking.VMAs.upper_bound(Base);
+-      if (Entry != VMATracking.VMAs.begin() && std::prev(Entry)->first + std::prev(Entry)->second.Length > Base) {
+-        --Entry;
+-      }
+-      for (; Entry != VMATracking.VMAs.end() && Entry->first < Top; ++Entry) {
+-        const auto& Mapping = Entry->second;
+-        if (!Mapping.Flags.Shared || !Mapping.Resource) {
+-          continue;
++      if (ProtMapping.Writable) {
++        auto Entry = VMATracking.VMAs.upper_bound(Base);
++        if (Entry != VMATracking.VMAs.begin() && std::prev(Entry)->first + std::prev(Entry)->second.Length > Base) {
++          --Entry;
+         }
+-        const uint64_t OverlapBase = std::max(Entry->first, Base);
+-        const uint64_t OverlapTop = std::min(Entry->first + Mapping.Length, Top);
+-        const uint64_t OffsetBase = OverlapBase - Entry->first + Mapping.Offset;
+-        const uint64_t OffsetTop = OffsetBase + (OverlapTop - OverlapBase);
+-        for (auto* Mirror = Mapping.Resource->FirstVMA; Mirror; Mirror = Mirror->ResourceNextVMA) {
+-          if (Mirror == &Mapping || !Mirror->Prot.IsExecutable(ReadImpliesExec)) {
++        for (; Entry != VMATracking.VMAs.end() && Entry->first < Top; ++Entry) {
++          const auto& Mapping = Entry->second;
++          if (!Mapping.Flags.Shared || !Mapping.Resource) {
+             continue;
+           }
+-          const uint64_t MirrorOffsetBase = Mirror->Offset;
+-          const uint64_t MirrorOffsetTop = Mirror->Offset + Mirror->Length;
+-          if (MirrorOffsetBase < OffsetTop && MirrorOffsetTop > OffsetBase) {
+-            const uint64_t MirroredOffset = std::max(MirrorOffsetBase, OffsetBase);
+-            const uint64_t MirroredLen = std::min(OffsetTop, MirrorOffsetTop) - MirroredOffset;
+-            MirrorRanges.emplace_back(MirroredOffset - MirrorOffsetBase + Mirror->Base, MirroredLen);
++          const uint64_t OverlapBase = std::max(Entry->first, Base);
++          const uint64_t OverlapTop = std::min(Entry->first + Mapping.Length, Top);
++          const uint64_t OffsetBase = OverlapBase - Entry->first + Mapping.Offset;
++          const uint64_t OffsetTop = OffsetBase + (OverlapTop - OverlapBase);
++          for (auto* Mirror = Mapping.Resource->FirstVMA; Mirror; Mirror = Mirror->ResourceNextVMA) {
++            if (Mirror == &Mapping || !Mirror->Prot.IsExecutable(ReadImpliesExec)) {
++              continue;
++            }
++            const uint64_t MirrorOffsetBase = Mirror->Offset;
++            const uint64_t MirrorOffsetTop = Mirror->Offset + Mirror->Length;
++            if (MirrorOffsetBase < OffsetTop && MirrorOffsetTop > OffsetBase) {
++              const uint64_t MirroredOffset = std::max(MirrorOffsetBase, OffsetBase);
++              const uint64_t MirroredLen = std::min(OffsetTop, MirrorOffsetTop) - MirroredOffset;
++              MirrorRanges.emplace_back(MirroredOffset - MirrorOffsetBase + Mirror->Base, MirroredLen);
++            }
+           }
+         }
+       }
+@@ -1107,7 +1118,7 @@ bool SyscallHandler::TrackMprotect(FEXCore::Core::InternalThreadState* Thread, v
+ }
+ 
+ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, size_t OldSize, size_t NewSize, int flags,
+-                                 uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutTouchedForceTSO) {
++                                 uint64_t NewAddress, bool& OutTouchedExecutable, bool& OutOldForceTSO, bool& OutNewForceTSO) {
+   OldSize = FEXCore::AlignUp(OldSize, FEXCore::Utils::FEX_PAGE_SIZE);
+   NewSize = FEXCore::AlignUp(NewSize, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+@@ -1121,17 +1132,22 @@ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uin
+ 
+   const bool ReadImpliesExec = AnyThreadHasReadImpliesExec.load(std::memory_order_acquire);
+   OutTouchedExecutable = OldProt.IsExecutable(ReadImpliesExec);
+-  OutTouchedForceTSO = OldFlags.HasForceTSO;
++  OutOldForceTSO = false;
++  OutNewForceTSO = false;
++
++  auto NewFlags = OldFlags;
++  NewFlags.HasForceTSO = false;
+ 
+   if (OldSize == 0) {
+     // Mirror existing mapping
+     // must be a shared mapping
+     LOGMAN_THROW_A_FMT(OldResource != nullptr, "VMA Tracking error");
+     LOGMAN_THROW_A_FMT(OldFlags.Shared, "VMA Tracking error");
+-    const auto AddTouch = VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, OldFlags, OldProt, ReadImpliesExec);
++    const auto AddTouch = VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, NewFlags, OldProt, ReadImpliesExec);
+     OutTouchedExecutable |= AddTouch.Executable;
+-    OutTouchedForceTSO |= AddTouch.ForceTSO;
++    OutNewForceTSO = AddTouch.ForceTSO;
+   } else {
++    OutOldForceTSO = OldFlags.HasForceTSO;
+ 
+ #ifndef MREMAP_DONTUNMAP
+ // MREMAP_DONTUNMAP is kernel 5.7+ and might not exist
+@@ -1140,13 +1156,13 @@ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uin
+     if (!(flags & MREMAP_DONTUNMAP)) {
+       const auto DelTouch = VMATracking.DeleteVMARange(CTX, OldAddress, OldSize, ReadImpliesExec, OldResource);
+       OutTouchedExecutable |= DelTouch.Executable;
+-      OutTouchedForceTSO |= DelTouch.ForceTSO;
++      OutOldForceTSO |= DelTouch.ForceTSO;
+     }
+ 
+     // Make anonymous mapping
+-    const auto AddTouch = VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, OldFlags, OldProt, ReadImpliesExec);
++    const auto AddTouch = VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, NewFlags, OldProt, ReadImpliesExec);
+     OutTouchedExecutable |= AddTouch.Executable;
+-    OutTouchedForceTSO |= AddTouch.ForceTSO;
++    OutNewForceTSO = AddTouch.ForceTSO;
+   }
+ }
+ 
+@@ -1167,7 +1183,7 @@ bool SyscallHandler::TrackShmat(FEXCore::Core::InternalThreadState* Thread, int
+ }
+ 
+ VMATracking::SHMDeleteResult SyscallHandler::TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr) {
+-  return VMATracking.DeleteSHMRegion(CTX, reinterpret_cast<uintptr_t>(shmaddr), AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
++  return VMATracking.DeleteSHMRegion(CTX, static_cast<uintptr_t>(shmaddr), AnyThreadHasReadImpliesExec.load(std::memory_order_acquire));
+ }
+ 
+ void SyscallHandler::TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice) {

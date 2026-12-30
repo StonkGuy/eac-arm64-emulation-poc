@@ -1,0 +1,238 @@
+From 1008ed0a523024030a0c650521e20dd04022368d Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:03:18 +0100
+Subject: [PATCH] LookupCache: spill large invalidations to heap and preserve
+ live L1/L2 on fallback
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp        | 30 ++++++++-----
+ FEXCore/Source/Interface/Core/LookupCache.h   | 45 ++++++++++++-------
+ .../include/FEXCore/Utils/SmallInlineVector.h | 19 ++++++++
+ FEXCore/unittests/APITests/LookupCache.cpp    | 34 +++++++++++++-
+ 4 files changed, 97 insertions(+), 31 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 33d1848..d2a96e5 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1316,6 +1316,7 @@ FEXCore::Context::CodeRangeInvalidationResult ContextImpl::InvalidateCodeBuffers
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+   std::scoped_lock lk {CodeBufferListLock};
+   FEXCore::Context::CodeRangeInvalidationResult Combined {};
++  size_t MatchingBuffers = 0;
+   auto it = CodeBufferList.begin();
+   while (it != CodeBufferList.end()) {
+     if (auto Strong = it->lock()) {
+@@ -1323,27 +1324,32 @@ FEXCore::Context::CodeRangeInvalidationResult ContextImpl::InvalidateCodeBuffers
+       if (Sub.FoundCode) {
+         Combined.FoundCode = true;
+         Combined.InvalidatedPageCount += Sub.InvalidatedPageCount;
+-        if (Sub.Overflowed) {
+-          Combined.Overflowed = true;
+-        } else if (!Combined.Overflowed) {
+-          for (const uint64_t Entry : Sub.InvalidatedEntries.span()) {
+-            auto Span = Combined.InvalidatedEntries.span();
+-            if (std::find(Span.begin(), Span.end(), Entry) == Span.end()) {
+-              if (Combined.InvalidatedEntries.size() < FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit) {
+-                Combined.InvalidatedEntries.push_back(Entry);
+-              } else {
+-                Combined.Overflowed = true;
+-                break;
+-              }
++        Combined.Overflowed |= Sub.Overflowed;
++        if (!Combined.Overflowed) {
++          if (MatchingBuffers == 0) {
++            Combined.InvalidatedEntries = std::move(Sub.InvalidatedEntries);
++          } else {
++            Combined.InvalidatedEntries.reserve(Combined.InvalidatedEntries.size() + Sub.InvalidatedEntries.size());
++            for (const uint64_t Entry : Sub.InvalidatedEntries.span()) {
++              Combined.InvalidatedEntries.push_back(Entry);
+             }
+           }
++        } else {
++          Combined.InvalidatedEntries.clear();
+         }
++        ++MatchingBuffers;
+       }
+       it++;
+     } else {
+       it = CodeBufferList.erase(it);
+     }
+   }
++  if (MatchingBuffers > 1 && Combined.InvalidatedEntries.size() > 1) {
++    auto Span = Combined.InvalidatedEntries.span();
++    std::sort(Span.begin(), Span.end());
++    auto End = std::unique(Span.begin(), Span.end());
++    Combined.InvalidatedEntries.resize(static_cast<size_t>(End - Span.begin()));
++  }
+   return Combined;
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 830021f..82a7abb 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -295,20 +295,18 @@ struct GuestToHostMap {
+     }
+     Result.FoundCode = detail::InvalidatePageMapRange(CodePages, Start, Length, [&](const auto& Entrypoints) {
+       ++Result.InvalidatedPageCount;
++      Result.InvalidatedEntries.reserve(Result.InvalidatedEntries.size() + Entrypoints.size());
+       for (const auto& Entry : Entrypoints) {
+         Erase(Entry, lk);
+-        if (!Result.Overflowed) {
+-          auto Span = Result.InvalidatedEntries.span();
+-          if (std::find(Span.begin(), Span.end(), Entry) == Span.end()) {
+-            if (Result.InvalidatedEntries.size() < FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit) {
+-              Result.InvalidatedEntries.push_back(Entry);
+-            } else {
+-              Result.Overflowed = true;
+-            }
+-          }
+-        }
++        Result.InvalidatedEntries.push_back(Entry);
+       }
+     });
++    if (Result.InvalidatedEntries.size() > 1) {
++      auto Span = Result.InvalidatedEntries.span();
++      std::sort(Span.begin(), Span.end());
++      auto End = std::unique(Span.begin(), Span.end());
++      Result.InvalidatedEntries.resize(static_cast<size_t>(End - Span.begin()));
++    }
+     return Result;
+   }
+ 
+@@ -655,22 +653,35 @@ public:
+     }
+ 
+     if (Result.Overflowed) {
+-      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
++      // Legacy full-cache fallback: zero GuestCode only (leaving HostCode, PagePointer, and AllocateOffset
++      // intact for concurrent lock-free L1/L2 readers on live threads).
++      auto* L1 = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++      for (size_t i = 0; i < CurrentL1Entries; ++i) {
++        if (L1[i].GuestCode != 0) {
++          L1[i].GuestCode = 0;
++        }
++      }
+       if (!DisableL2Cache()) {
+-        FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+-                                            VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
+-        AllocateOffset = 0;
++        auto* L2Entries = reinterpret_cast<LookupCacheEntry*>(PageMemory);
++        const size_t L2Count = AllocateOffset / sizeof(LookupCacheEntry);
++        for (size_t i = 0; i < L2Count; ++i) {
++          if (L2Entries[i].GuestCode != 0) {
++            L2Entries[i].GuestCode = 0;
++          }
++        }
+       }
+       return true;
+     }
+ 
+     bool NeedsCallRetFlush = false;
+     for (const uint64_t Entry : Result.InvalidatedEntries.span()) {
+-      InvalidateCacheNoLock(Entry);
+-      NeedsCallRetFlush |= HasTouchedCodePage(Entry >> 12);
++      if (HasTouchedCodePage(Entry >> 12)) {
++        InvalidateCacheNoLock(Entry);
++        NeedsCallRetFlush = true;
++      }
+     }
+ 
+-    if (!NeedsCallRetFlush) {
++    if (!NeedsCallRetFlush && Result.InvalidatedEntries.empty()) {
+       const uint64_t StartPage = Start >> 12;
+       const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
+       const uint64_t EndPage = Last >> 12;
+diff --git a/FEXCore/include/FEXCore/Utils/SmallInlineVector.h b/FEXCore/include/FEXCore/Utils/SmallInlineVector.h
+index bf853f8..02de129 100644
+--- a/FEXCore/include/FEXCore/Utils/SmallInlineVector.h
++++ b/FEXCore/include/FEXCore/Utils/SmallInlineVector.h
+@@ -8,6 +8,7 @@
+ #include <cstddef>
+ #include <iterator>
+ #include <span>
++#include <type_traits>
+ #include <utility>
+ 
+ namespace FEXCore {
+@@ -61,6 +62,24 @@ public:
+     }
+   }
+ 
++  void resize(size_t NewSize) {
++    if (Spilled) {
++      Heap.resize(NewSize);
++      return;
++    }
++    if (NewSize <= InlineCap) {
++      if (NewSize > Count) {
++        std::fill(Inline.data() + Count, Inline.data() + NewSize, T {});
++      } else if constexpr (!std::is_trivially_destructible_v<T>) {
++        std::fill(Inline.data() + NewSize, Inline.data() + Count, T {});
++      }
++      Count = NewSize;
++      return;
++    }
++    SpillToHeap(NewSize);
++    Heap.resize(NewSize);
++  }
++
+   void reserve(size_t NewCap) {
+     if (NewCap > InlineCap) {
+       if (!Spilled) {
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index e0c7158..2916bd8 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -508,7 +508,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - TouchedCodePageBloom inv
+   CHECK_FALSE(HasL1Entry(GuestAddr));
+   CHECK_FALSE(HasL2Entry(GuestAddr));
+ 
+-  // (d) Overflow invalidation (> 64 entries) clears L1/L2 via VirtualDontNeed on touched thread and skips untouched thread.
++  // (d) Large invalidation (> 64 entries) spills InvalidatedEntries to heap, invalidates touched threads, and skips untouched pages/threads.
+   constexpr size_t OverflowCount = FEXCore::Context::CodeRangeInvalidationResult::InlineEntryLimit + 16;
+   {
+     auto wlk = Cache()->AcquireWriteLock(Thread);
+@@ -521,10 +521,40 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - TouchedCodePageBloom inv
+   }
+   const auto ResOverflow = Cache()->Shared->InvalidateRange(0x200000ULL, 0x1000ULL);
+   CHECK(ResOverflow.FoundCode);
+-  CHECK(ResOverflow.Overflowed);
++  CHECK_FALSE(ResOverflow.Overflowed);
++  CHECK(ResOverflow.InvalidatedEntries.size() == OverflowCount);
+   CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
++  {
++    const std::array<uint64_t, 1> UnrelatedPage {0x900000ULL};
++    OtherThread->LookupCache->AddBlockMapping(OtherThread, 0x900000ULL, UnrelatedPage, reinterpret_cast<void*>(0x99990000ULL));
++    CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
++    const auto* OtherL1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(OtherThread->LookupCache->GetL1Pointer());
++    CHECK(OtherL1[OtherThread->LookupCache->L1Index(0x900000ULL)].GuestCode == 0x900000ULL);
++    auto lk = OtherThread->LookupCache->AcquireWriteLock();
++    OtherThread->LookupCache->ClearThreadLocalCaches(lk);
++  }
+   CHECK(Cache()->InvalidateCacheRangeNoLock(0x200000ULL, 0x1000ULL, ResOverflow));
+   CHECK_FALSE(HasL1Entry(0x200000ULL));
++  CHECK_FALSE(HasL1Entry(0x200000ULL + (OverflowCount - 1) * 0x20ULL));
++  {
++    const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Cache()->GetL1Pointer());
++    CHECK(L1[Cache()->L1Index(0x200000ULL)].HostCode != 0);
++  }
++
++  // (d2) Explicit Overflowed=true fallback zeros GuestCode in L1/L2 while preserving L1 HostCode and skipping untouched threads.
++  const std::array<uint64_t, 1> FallbackPage {0x300000ULL};
++  InsertAndCacheInL1L2(0x300000ULL, FallbackPage, 0x55550000ULL);
++  FEXCore::Context::CodeRangeInvalidationResult FallbackResult {};
++  FallbackResult.FoundCode = true;
++  FallbackResult.Overflowed = true;
++  CHECK_FALSE(OtherThread->LookupCache->InvalidateCacheRangeNoLock(0x300000ULL, 0x1000ULL, FallbackResult));
++  CHECK(Cache()->InvalidateCacheRangeNoLock(0x300000ULL, 0x1000ULL, FallbackResult));
++  CHECK_FALSE(HasL1Entry(0x300000ULL));
++  CHECK_FALSE(HasL2Entry(0x300000ULL));
++  {
++    const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Cache()->GetL1Pointer());
++    CHECK(L1[Cache()->L1Index(0x300000ULL)].HostCode == 0x55550000ULL);
++  }
+ 
+   // (e) Warm FastL3Table hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
+   {

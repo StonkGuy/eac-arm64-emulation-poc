@@ -1,0 +1,134 @@
+From 9e5836c5ff583a6a17a87c7f978da7c46853aaf4 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:35:46 +0100
+Subject: [PATCH] CodeBuffer: use ForkableUniqueMutex for
+ SharedCodeBufferManager and CodeBufferListLock
+
+---
+ FEXCore/Source/Interface/Context/Context.h    |  2 +-
+ FEXCore/Source/Interface/Core/Core.cpp        | 11 +++++--
+ .../Interface/Core/SharedCodeBufferManager.h  | 16 +++++++++-
+ .../APITests/SyncCodeBufferUpdate.cpp         | 31 +++++++++++++++++++
+ 4 files changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index d264188..3299d5d 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -523,7 +523,7 @@ private:
+   bool MonoDetected = false;
+   std::atomic<uint64_t> MonoBackpatcherBlock;
+ 
+-  std::mutex CodeBufferListLock;
++  FEXCore::ForkableUniqueMutex CodeBufferListLock;
+   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
+ };
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index f8523d7..062c117 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -466,20 +466,27 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
+       CodeMapWriter->ResetAfterFork();
+     }
+ 
+-    CodeInvalidationMutex.StealAndDropActiveLocks();
+     if (Config.StrictInProcessSplitLocks) {
+       StrictSplitLockMutex = 0;
+     }
++    CodeBufferListLock.StealAndDropActiveLocks();
++    SharedCodeBufferManager::UnlockAfterFork(true);
++    CodeInvalidationMutex.StealAndDropActiveLocks();
+   } else {
+-    CodeInvalidationMutex.unlock();
+     if (Config.StrictInProcessSplitLocks) {
+       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
+     }
++    CodeBufferListLock.unlock();
++    SharedCodeBufferManager::UnlockAfterFork(false);
++    CodeInvalidationMutex.unlock();
+   }
+ }
+ 
+ void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
++  // Lock order: CodeInvalidationMutex -> SharedCodeBufferManager::Lock -> CodeBufferListLock -> Allocator -> StrictSplitLock -> DiskCache
+   CodeInvalidationMutex.lock();
++  SharedCodeBufferManager::LockBeforeFork();
++  CodeBufferListLock.lock();
+   Allocator::LockBeforeFork(Thread);
+   if (Config.StrictInProcessSplitLocks) {
+     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index b622498..7527b03 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -185,8 +185,22 @@ public:
+ 
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+ 
++#ifndef _WIN32
++  void LockBeforeFork() {
++    Lock.lock();
++  }
++
++  void UnlockAfterFork(bool Child) {
++    if (Child) {
++      Lock.StealAndDropActiveLocks();
++    } else {
++      Lock.unlock();
++    }
++  }
++#endif
++
+ private:
+-  std::mutex Lock;
++  FEXCore::ForkableUniqueMutex Lock;
+   fextl::shared_ptr<CodeBuffer> Latest;
+   std::atomic<uint64_t> Generation {0};
+ 
+diff --git a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+index 140ac5e..1b7fe98 100644
+--- a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
++++ b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+@@ -19,6 +19,10 @@
+ #include <memory>
+ #include <optional>
+ #include <sys/mman.h>
++#ifndef _WIN32
++#include <sys/wait.h>
++#include <unistd.h>
++#endif
+ 
+ namespace {
+ class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+@@ -222,3 +226,30 @@ TEST_CASE("CodeBuffer - 512 MiB 4x128 MiB zoned allocation never spans zone boun
+   CHECK(SmallBuffer.ZoneBytes() == 1024 * 1024 * 16);
+   CHECK(SmallBuffer.AtomicAllocateBuffer(1024).BufferAllocationOffset == SmallBuffer.ZoneBegin(0));
+ }
++
++#ifndef _WIN32
++TEST_CASE_METHOD(SyncCodeBufferFixture, "ForkableCodeBufferLocks - LockBeforeFork and UnlockAfterFork do not deadlock") {
++  auto Prev = CTXImpl->GetLatest();
++  REQUIRE(Prev != nullptr);
++
++  CTXImpl->LockBeforeFork(Thread1);
++  pid_t Pid = fork();
++  REQUIRE(Pid >= 0);
++  if (Pid == 0) {
++    CTXImpl->UnlockAfterFork(Thread1, /*Child=*/true);
++    auto ChildBuf = CTXImpl->StartLargerCodeBuffer(Prev);
++    auto Latest = CTXImpl->GetLatest();
++    _exit((ChildBuf && Latest == ChildBuf && ChildBuf != Prev) ? 0 : 1);
++  }
++
++  CTXImpl->UnlockAfterFork(Thread1, /*Child=*/false);
++  int Status = 0;
++  REQUIRE(waitpid(Pid, &Status, 0) == Pid);
++  REQUIRE(WIFEXITED(Status));
++  CHECK(WEXITSTATUS(Status) == 0);
++
++  auto ParentBuf = CTXImpl->StartLargerCodeBuffer(Prev);
++  CHECK(ParentBuf != nullptr);
++  CHECK(ParentBuf != Prev);
++}
++#endif

@@ -1,0 +1,130 @@
+From 0768dc35f11e70570179127f75dc6752b67d2f79 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:35:27 +0100
+Subject: [PATCH] Tests: align DiskCache, LookupCache, DispatcherFastLookup,
+ and l1-miss-fast-l3 with Wave 5 Rev 4 and XOR L1 hash
+
+- APITests/DiskCache: expect FormatVersion Rev 4 (0x842B / 33835) bumped by #44.
+- APITests/LookupCache: use (1 << 33) collision address for XOR L1 hash (Addr ^ (Addr >> 13)).
+- APITests/DispatcherFastLookup: index HasL1Entry via LookupCache::L1Index() and align 2 MiB base with ((1 << 20) | (1 << 7)) offset so Block2/Block4 alias Block1/Block3 across all L1 sizes.
+- eac-tests/l1-miss-fast-l3: align 2 MiB base and use 0x101080/0x102080 offsets so the fast-L3 conflict loops actually miss L1 and enter Dispatcher::NoBlock under the XOR L1 hash.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/unittests/APITests/DiskCache.cpp      |  2 +-
+ .../APITests/DispatcherFastLookup.cpp         | 53 ++++++++++---------
+ FEXCore/unittests/APITests/LookupCache.cpp    |  2 +-
+ 3 files changed, 29 insertions(+), 28 deletions(-)
+
+diff --git a/FEXCore/unittests/APITests/DiskCache.cpp b/FEXCore/unittests/APITests/DiskCache.cpp
+index 8ca3d7f..e6f7614 100644
+--- a/FEXCore/unittests/APITests/DiskCache.cpp
++++ b/FEXCore/unittests/APITests/DiskCache.cpp
+@@ -221,7 +221,7 @@ void ConfigureThreadHandlers() {
+ } // namespace
+ 
+ TEST_CASE("DiskCache - FormatVersion unchanged") {
+-  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (3U << 8) | 43U));
++  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (4U << 8) | 43U));
+ }
+ 
+ TEST_CASE("SyscallHandler - Default QueryExecutableRangeAndFileSection delegates cleanly") {
+diff --git a/FEXCore/unittests/APITests/DispatcherFastLookup.cpp b/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
+index 55c9d31..71f8f4d 100644
+--- a/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
++++ b/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
+@@ -148,9 +148,8 @@ struct DispatcherFastLookupFixture {
+   }
+ 
+   static bool HasL1Entry(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) {
+-    const auto Mask = Thread->LookupCache->GetScaledL1PointerMask() >> 4;
+     const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Thread->LookupCache->GetL1Pointer());
+-    return L1[GuestAddr & Mask].GuestCode == GuestAddr;
++    return L1[Thread->LookupCache->L1Index(GuestAddr)].GuestCode == GuestAddr;
+   }
+ 
+   bool Is64BitMode;
+@@ -177,26 +176,27 @@ TEST_CASE("Dispatcher - Fast L3 exit SignalDelegatorConfig covers guard exit and
+ TEST_CASE("Dispatcher - NoBlock x64 miss backward branch and fast L3 hit preserve all SRA state") {
+   DispatcherFastLookupFixture Fixture(true);
+   MappedRegion Region;
+-  REQUIRE(Region.Allocate(0x210000ULL, false));
++  REQUIRE(Region.Allocate(0x400000ULL, false));
++  uint8_t* const Base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(Region.Ptr) + 0x1FFFFFULL) & ~uintptr_t {0x1FFFFFULL});
+ 
+   // Block 1 (offset 0x1000): jmp rax (FF E0)
+-  // Block 2 (offset 0x101000, aliases Block 1 in L1 across all L1 sizes): hlt (F4)
++  // Block 2 (offset 0x101080, aliases Block 1 under XOR L1 hash (Addr ^ (Addr >> 13))): hlt (F4)
+   // Block 3 (offset 0x2000): call rax (FF D0); hlt (F4)
+-  // Block 4 (offset 0x102000): ret (C3)
+-  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x1000);
+-  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x101000);
+-  const uint64_t Block3RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x2000);
+-  const uint64_t Block4RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x102000);
+-  const uint64_t StackTop = reinterpret_cast<uint64_t>(Region.Ptr + 0xF000);
+-
+-  Region.Ptr[0x1000] = 0xFF;
+-  Region.Ptr[0x1001] = 0xE0;
+-  Region.Ptr[0x101000] = 0xF4;
+-
+-  Region.Ptr[0x2000] = 0xFF;
+-  Region.Ptr[0x2001] = 0xD0;
+-  Region.Ptr[0x2002] = 0xF4;
+-  Region.Ptr[0x102000] = 0xC3;
++  // Block 4 (offset 0x102080, aliases Block 3 under XOR L1 hash): ret (C3)
++  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Base + 0x1000);
++  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Base + 0x101080);
++  const uint64_t Block3RIP = reinterpret_cast<uint64_t>(Base + 0x2000);
++  const uint64_t Block4RIP = reinterpret_cast<uint64_t>(Base + 0x102080);
++  const uint64_t StackTop = reinterpret_cast<uint64_t>(Base + 0xF000);
++
++  Base[0x1000] = 0xFF;
++  Base[0x1001] = 0xE0;
++  Base[0x101080] = 0xF4;
++
++  Base[0x2000] = 0xFF;
++  Base[0x2001] = 0xD0;
++  Base[0x2002] = 0xF4;
++  Base[0x102080] = 0xC3;
+ 
+   alignas(16) std::array<uint64_t, 64> CallRet1 {};
+   alignas(16) std::array<uint64_t, 64> CallRet2 {};
+@@ -284,17 +284,18 @@ TEST_CASE("Dispatcher - NoBlock x64 miss backward branch and fast L3 hit preserv
+ TEST_CASE("Dispatcher - NoBlock x32 miss backward branch and fast L3 hit preserve all SRA state") {
+   DispatcherFastLookupFixture Fixture(false);
+   MappedRegion Region;
+-  REQUIRE(Region.Allocate(0x210000ULL, true));
++  REQUIRE(Region.Allocate(0x400000ULL, true));
++  uint8_t* const Base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(Region.Ptr) + 0x1FFFFFULL) & ~uintptr_t {0x1FFFFFULL});
+ 
+-  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x1000);
+-  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x101000);
+-  const uint64_t StackTop = reinterpret_cast<uint64_t>(Region.Ptr + 0xF000);
++  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Base + 0x1000);
++  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Base + 0x101080);
++  const uint64_t StackTop = reinterpret_cast<uint64_t>(Base + 0xF000);
+   REQUIRE(Block2RIP < 0x1'0000'0000ULL);
+ 
+   // jmp eax (FF E0) -> hlt (F4)
+-  Region.Ptr[0x1000] = 0xFF;
+-  Region.Ptr[0x1001] = 0xE0;
+-  Region.Ptr[0x101000] = 0xF4;
++  Base[0x1000] = 0xFF;
++  Base[0x1001] = 0xE0;
++  Base[0x101080] = 0xF4;
+ 
+   alignas(16) std::array<uint64_t, 64> CallRet1 {};
+   alignas(16) std::array<uint64_t, 64> CallRet2 {};
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index 12b1fb6..464d7fc 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -321,7 +321,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast
+   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+ 
+   // Evict from L1 with a colliding entry (keeping CachedCodePages populated), then re-hit via L3.
+-  const uint64_t CollidingAddr = GuestAddr ^ (1ULL << 20);
++  const uint64_t CollidingAddr = GuestAddr ^ (1ULL << 33);
+   const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
+   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+   REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr));

@@ -1,0 +1,89 @@
+From 536663b59ee1b66e0a5646f2650aed3a66f8b338 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:15:16 +0100
+Subject: [PATCH] LinuxSyscalls/VMA: serialize deferred VMA resource deletions
+ under VMATracking.Mutex
+
+Clearing caller-local DeferredDeletions unlocked raced AbstractCodeCache::MappedCodeBuffers against concurrent LoadCodeCache registration and async signal IsAddressInCodeBuffer lookups when destroying a MappedResource with a MappedCache. Add FlushDeferredVMAResources to acquire VMATracking.Mutex with signal deferral only when DeferredDeletions is non-empty and call it from GuestMmap, GuestMunmap, GuestMremap, GuestShmat, and GuestShmdt.
+---
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.h    |  2 ++
+ .../LinuxSyscalls/SyscallsSMCTracking.cpp      | 18 +++++++++++++-----
+ 2 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index a7fa209..34dc15e 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -273,6 +273,8 @@ public:
+                                          uint64_t Length, fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
+   VMATracking::SHMDeleteResult TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr,
+                                           fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
++  void FlushDeferredVMAResources(FEXCore::Core::InternalThreadState* Thread,
++                                 fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
+   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
+   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 3c0ea23..ff09bc8 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -415,6 +415,14 @@ LoadCodeCache(FEXCore::Core::InternalThreadState& Thread, VMATracking::VMATracki
+   return Result;
+ }
+ 
++void SyscallHandler::FlushDeferredVMAResources(FEXCore::Core::InternalThreadState* Thread,
++                                               fextl::vector<VMATracking::MappedResource>& DeferredDeletions) {
++  if (!DeferredDeletions.empty()) {
++    auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
++    DeferredDeletions.clear();
++  }
++}
++
+ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length, int prot, int flags,
+                                 int fd, off_t offset) {
+   LOGMAN_THROW_A_FMT(Is64Bit || (length >> 32) == 0, "values must fit to 32 bits");
+@@ -457,7 +465,7 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+   if (NeedInvalidation) {
+     InvalidateCodeRangeIfNecessary(Thread, Result, Size);
+   }
+-  DeferredDeletions.clear();
++  FlushDeferredVMAResources(Thread, DeferredDeletions);
+ 
+   if (OverwroteForceTSO || LateMetadata) {
+     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
+@@ -524,7 +532,7 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
+   if (WasExecutable) {
+     InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), Size);
+   }
+-  DeferredDeletions.clear();
++  FlushDeferredVMAResources(Thread, DeferredDeletions);
+ 
+   if (Size && TouchedForceTSO) {
+     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
+@@ -566,7 +574,7 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
+   if (InvalidateOld || InvalidateNew) {
+     InvalidateCodeRangeIfNecessaryOnRemap(Thread, OldAddr, Result, AlignedOldSize, AlignedNewSize, InvalidateOld, InvalidateNew);
+   }
+-  DeferredDeletions.clear();
++  FlushDeferredVMAResources(Thread, DeferredDeletions);
+ 
+   const bool OldForceTSO = RemapRes.DelTouch.ForceTSO || RemapRes.OldHasForceTSO;
+   const bool RemoveOldMoved = Moved && OldForceTSO && AlignedOldSize != 0;
+@@ -852,7 +860,7 @@ uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadS
+   if (Touch.Executable) {
+     InvalidateCodeRangeIfNecessary(Thread, Result, Length);
+   }
+-  DeferredDeletions.clear();
++  FlushDeferredVMAResources(Thread, DeferredDeletions);
+ 
+   if (Touch.ForceTSO && Length != 0) {
+     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
+@@ -885,7 +893,7 @@ uint64_t SyscallHandler::GuestShmdt(bool Is64Bit, FEXCore::Core::InternalThreadS
+   if (DeleteRes.Executable) {
+     InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uintptr_t>(shmaddr), DeleteRes.Length);
+   }
+-  DeferredDeletions.clear();
++  FlushDeferredVMAResources(Thread, DeferredDeletions);
+   return Result;
+ }
+ 

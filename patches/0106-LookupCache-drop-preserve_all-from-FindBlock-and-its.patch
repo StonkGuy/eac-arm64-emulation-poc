@@ -1,0 +1,94 @@
+From 0a3f5ed6616b170168d6c12a3bb213082c1a67c1 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 18:48:01 +0100
+Subject: [PATCH] LookupCache: drop preserve_all from FindBlock and its cold
+ helpers
+
+Remove FEXCORE_PRESERVE_ALL_ATTR from LookupCache::FindBlock, FindBlockColdPopulateSlow, EnsureCachedCodePagesSlow, and CacheL2MappingSlow.
+
+Under Clang 21 AArch64 (-fstack-protector), FindBlock still spilled q8-q31 (496 bytes) on every entry while causing deterministic Wine/Proton startup hangs (iscriptevaluator.exe and 7-thread VRChat.exe stalls). Keeping LookupExistingBlockFast as the preserve_all boundary preserves the Dispatcher::NoBlock ABI while eliminating the regression.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/LookupCache.h | 12 ++++++------
+ FEXCore/unittests/APITests/LookupCache.cpp  | 17 +++++++++++++++++
+ 2 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index db63fe5..3d40f95 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -347,7 +347,8 @@ public:
+     return (Address ^ (Address >> 13)) & L1PointerMask;
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
++  // Use standard AAPCS64 here; LookupExistingBlockFast provides the preserve_all boundary for JIT callers.
++  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed (GuestCode == 0 is the empty/invalidated sentinel).
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
+     if (Address != 0 && L1Entry.GuestCode == Address) {
+@@ -384,8 +385,7 @@ public:
+       }
+ 
+       if (!HostPtr) {
+-        // Try L3 via flat open-addressed FastL3Table so FindBlock stays free of AAPCS64
+-        // calls and avoids preserve_all q8-q31 prologue/epilogue spills.
++        // Try L3 via flat open-addressed FastL3Table to avoid BlockList hash-node chasing on misses/populates.
+         if (const uintptr_t FastHost = Shared->FindHostCodeFast(Address, lk)) {
+           const auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
+           if (Address != 0 && Known.GuestCode == Address && Known.HostCode == FastHost) [[likely]] {
+@@ -608,14 +608,14 @@ private:
+     }
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  __attribute__((noinline)) void
+   FindBlockColdPopulateSlow(uint64_t Address, const LookupCacheReadLockToken& lk) {
+     if (const auto* Entry = Shared->FindBlock(Address, lk)) [[likely]] {
+       CacheBlockMapping(Address, *Entry, false, lk);
+     }
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  __attribute__((noinline)) void
+   EnsureCachedCodePagesSlow(uint64_t Address, const GuestToHostMap::BlockEntry& Entry) {
+     for (const auto& CodePage : Entry.CodePages) {
+       const uint64_t Page = CodePage >> 12;
+@@ -629,7 +629,7 @@ private:
+     }
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  __attribute__((noinline)) void
+   CacheL2MappingSlow(uint64_t FullAddress, uintptr_t HostCode, const LookupCacheBaseLockToken& lk) {
+     // Do ful map
+     uint64_t Address = FullAddress & (VirtualMemSize - 1);
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index aafcca3..b0237f8 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -426,6 +426,23 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter
+   CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
+   CHECK_FALSE(HasL1Entry(GuestAddr));
+   CHECK_FALSE(HasL2Entry(GuestAddr));
++
++  // (d) Warm FastL3Table + KnownCachedBlocks hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
++  REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
++  REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
++  REQUIRE(HasL2Entry(GuestAddr, HostAddr2));
++  Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
++  REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr2));
++  {
++    auto lk = Cache()->AcquireReadLock();
++    Cache()->ClearL2Cache(lk);
++  }
++  REQUIRE_FALSE(HasL2Entry(GuestAddr));
++  auto* CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
++  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr2);
++  CHECK(HasL1Entry(GuestAddr, HostAddr2));
++  CHECK(HasL2Entry(GuestAddr, HostAddr2));
++  CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+ }
+ 
+ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, replace, backshift erase, sentinels, and clear") {

@@ -1,0 +1,62 @@
+From 954136d853cc2a0f4d75d04e2805888591dde106 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:00:48 +0100
+Subject: [PATCH] Tests: fix CreateDeadFlagCalculationEliminination spelling in
+ APITests
+
+Fix the factory function name in FoldBranchAndVExtract.cpp to match
+FEXCore/Source/Interface/IR/Passes.h (CreateDeadFlagCalculationEliminination),
+remove unused ContextImpl fixture state, and start VerifyUseCounts at
+NodeID 1 (skipping InvalidNode).
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp | 7 ++-----
+ 1 file changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+index 833118b..ca40d6c 100644
+--- a/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
++++ b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+@@ -1,7 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include <catch2/catch_test_macros.hpp>
+ 
+-#include "Interface/Context/Context.h"
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+ #include "Interface/Core/CPUBackend.h"
+ #include "Interface/Core/JIT/DebugData.h"
+@@ -78,7 +77,6 @@ struct FoldBranchTestFixture {
+     CTX->SetSyscallHandler(&SyscallHandler);
+     REQUIRE(CTX->InitCore());
+ 
+-    CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+     Thread = CTX->CreateThread(nullptr);
+     REQUIRE(Thread != nullptr);
+   }
+@@ -94,7 +92,6 @@ struct FoldBranchTestFixture {
+   FEXCore::SignalDelegator SignalDelegator {};
+   TestSyscallHandler SyscallHandler {};
+   fextl::unique_ptr<FEXCore::Context::Context> CTX;
+-  FEXCore::Context::ContextImpl* CTXImpl {};
+   FEXCore::Core::InternalThreadState* Thread {};
+ };
+ 
+@@ -120,7 +117,7 @@ void VerifyUseCounts(FEXCore::IR::IRListView View) {
+     }
+   }
+ 
+-  for (uint32_t i = 0; i < Count; ++i) {
++  for (uint32_t i = 1; i < Count; ++i) {
+     auto [Node, IROp] = View.at(FEXCore::IR::NodeID {i})();
+     if (IROp->Op != FEXCore::IR::OP_CODEBLOCK && IROp->Op != FEXCore::IR::OP_IRHEADER) {
+       INFO("Node %" << i << " (" << FEXCore::IR::GetName(IROp->Op) << ")");
+@@ -211,7 +208,7 @@ template<typename BuilderFn>
+ auto RunDFEAndValidate(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass Cond, BuilderFn&& Builder,
+                        bool SuccessorClobbersNZCV = true) {
+   auto Built = BuildBranchIR(Emit, Cond, std::forward<BuilderFn>(Builder), SuccessorClobbersNZCV);
+-  FEXCore::IR::CreateDeadFlagCalculationElimination()->Run(Emit);
++  FEXCore::IR::CreateDeadFlagCalculationEliminination()->Run(Emit);
+   FEXCore::IR::Validation::CreateIRValidation()->Run(Emit);
+   VerifyUseCounts(Emit->ViewIR());
+   return Built;

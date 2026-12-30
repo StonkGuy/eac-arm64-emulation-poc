@@ -1,0 +1,36 @@
+From 9a719df00b4c9ebe71cc881f481c185ce826ff97 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:09:04 +0100
+Subject: [PATCH] FEXCore/JIT: release spill slots before Syscall and
+ ThreadRemoveCodeEntry
+
+---
+ FEXCore/Source/Interface/Core/JIT/BranchOps.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index d48a25e..383c1ae 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -310,6 +310,10 @@ DEF_OP(CondJump) {
+ DEF_OP(Syscall) {
+   SpillStaticRegs(TMP1);
+ 
++  // The dispatcher continues to the next block, which allocates its own spill slots;
++  // release this block's spill slots first, matching ExitFunction.
++  ResetStack();
++
+   // Jump to the syscall dispatch handler. We won't return after this.
+   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchSyscallHandler));
+   br(TMP1);
+@@ -401,6 +405,10 @@ DEF_OP(ThreadRemoveCodeEntry) {
+ 
+   SpillStaticRegs(TMP1);
+ 
++  // Release this block's spill slots before setting argument registers, as a large
++  // spill frame uses TMP1 (x0 on Linux ARM64).
++  ResetStack();
++
+   // Store the new RIP to go to.
+   str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+ 

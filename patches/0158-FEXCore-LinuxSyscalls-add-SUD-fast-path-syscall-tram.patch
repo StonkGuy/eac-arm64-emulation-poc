@@ -1,0 +1,3111 @@
+From 0f4058c64076c1f3dc972a12567602b2edebb7ac Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 11:45:36 +0100
+Subject: [PATCH] FEXCore,LinuxSyscalls: add SUD fast-path syscall trampoline,
+ Apple SIMD wins, and ProtectedCodePageBloom
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp        |  47 ++--
+ FEXCore/Source/Interface/Core/DiskCache.h     |   3 +-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 200 +++++++++++--
+ .../Interface/Core/Dispatcher/Dispatcher.h    |   8 +
+ .../Source/Interface/Core/JIT/BranchOps.cpp   |   4 +-
+ FEXCore/Source/Interface/Core/LookupCache.cpp |   3 +-
+ FEXCore/Source/Interface/Core/LookupCache.h   |  63 ++++-
+ .../Interface/Core/OpcodeDispatcher.cpp       |   3 -
+ .../Core/OpcodeDispatcher/AVX_128.cpp         |  35 ++-
+ .../Core/OpcodeDispatcher/Vector.cpp          | 262 ++++++++++++++++--
+ FEXCore/include/FEXCore/Core/CoreState.h      |   5 +
+ .../include/FEXCore/Core/SignalDelegator.h    |   8 +
+ FEXCore/include/FEXCore/HLE/SyscallHandler.h  |  13 +
+ FEXCore/unittests/APITests/DiskCache.cpp      |   2 +-
+ .../LinuxEmulation/ArchHelpers/MContext.h     |   8 +
+ .../LinuxEmulation/LinuxSyscalls/PtraceEmu.h  |   4 +
+ .../LinuxSyscalls/Seccomp/SeccompEmulator.cpp |  11 +
+ .../LinuxSyscalls/SignalDelegator.cpp         |  52 +++-
+ .../LinuxSyscalls/SignalDelegator.h           |  18 +-
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.cpp |   2 +
+ .../LinuxSyscalls/Syscalls/Thread.cpp         |   4 +
+ .../LinuxSyscalls/x64/Syscalls.cpp            |  40 +++
+ .../LinuxSyscalls/x64/Syscalls.h              |   5 +
+ unittests/InstructionCountCI/AFP/H0F3A.json   |   2 +-
+ .../AFP/SVE256/Secondary.json                 |   2 +-
+ .../AFP/SVE256/Secondary_REP.json             |   2 +-
+ .../AFP/SVE256/Secondary_REPNE.json           |   2 +-
+ .../InstructionCountCI/AFP/Secondary.json     |   2 +-
+ .../InstructionCountCI/AFP/Secondary_REP.json |   2 +-
+ .../AFP/Secondary_REPNE.json                  |   2 +-
+ .../InstructionCountCI/AFP/VEX_map1.json      |   2 +-
+ .../InstructionCountCI/AFP/VEX_map3.json      |   2 +-
+ unittests/InstructionCountCI/AVX128/FMA4.json |   2 +-
+ .../InstructionCountCI/AVX128/VEX_map1.json   |  59 ++--
+ .../AVX128/VEX_map1_FCMA.json                 |   2 +-
+ .../AVX128/VEX_map1_SVE128.json               |   2 +-
+ .../AVX128/VEX_map1_flagm.json                |   2 +-
+ .../InstructionCountCI/AVX128/VEX_map2.json   |   2 +-
+ .../AVX128/VEX_map2_AFP.json                  |   2 +-
+ .../AVX128/VEX_map2_DOTPROD.json              |   2 +-
+ .../AVX128/VEX_map2_I8MM.json                 |   2 +-
+ .../AVX128/VEX_map2_SVE128.json               |   2 +-
+ .../AVX128/VEX_map2_flagm.json                |   2 +-
+ .../InstructionCountCI/AVX128/VEX_map3.json   |   2 +-
+ .../AVX128/VEX_map3_SVE128.json               |   2 +-
+ .../AVX128/VEX_map_group.json                 |   2 +-
+ unittests/InstructionCountCI/Atomics.json     |   2 +-
+ .../InstructionCountCI/Crypto/H0F38.json      |   2 +-
+ .../Crypto/H0F38_SVE128.json                  |   2 +-
+ .../InstructionCountCI/Crypto/H0F3A.json      |   2 +-
+ unittests/InstructionCountCI/DDD.json         |   2 +-
+ .../FEXOpt/AddressingLimitations.json         |   2 +-
+ .../FEXOpt/AddressingLimitations_32Bit.json   |   2 +-
+ .../InstructionCountCI/FEXOpt/MultiInst.json  |   2 +-
+ .../FEXOpt/MultiInst_32bit.json               |   2 +-
+ .../FEXOpt/MultiInst_AFP.json                 |   2 +-
+ .../FEXOpt/MultiInst_TSO.json                 |   2 +-
+ .../FEXOpt/MultiInst_TSO_32bit.json           |   2 +-
+ .../InstructionCountCI/FEXOpt/Peephole.json   |   2 +-
+ .../FEXOpt/Peephole_SVE128.json               |   2 +-
+ .../InstructionCountCI/FEXOpt/libnss.json     |   2 +-
+ .../InstructionCountCI/FlagM/Atomics.json     |   2 +-
+ .../InstructionCountCI/FlagM/FlagOpts.json    |   2 +-
+ unittests/InstructionCountCI/FlagM/H0F38.json |   2 +-
+ .../InstructionCountCI/FlagM/HotBlocks.json   |   2 +-
+ .../FlagM/HotBlocks_32Bit.json                |   2 +-
+ .../FlagM/HotBlocks_AFP.json                  |   2 +-
+ .../FlagM/HotBlocks_TSO_32Bit.json            |   2 +-
+ .../InstructionCountCI/FlagM/Primary.json     |   2 +-
+ .../FlagM/PrimaryGroup.json                   |   2 +-
+ .../FlagM/Primary_32Bit.json                  |   2 +-
+ .../InstructionCountCI/FlagM/Secondary.json   |   2 +-
+ .../FlagM/SecondaryGroup.json                 |   2 +-
+ .../FlagM/SecondaryModRM.json                 |   2 +-
+ .../FlagM/Secondary_OpSize.json               |   2 +-
+ .../FlagM/Secondary_REP.json                  |   2 +-
+ .../FlagM/Secondary_REP_CSSC.json             |   2 +-
+ .../InstructionCountCI/FlagM/VEX_map1.json    |   2 +-
+ .../InstructionCountCI/FlagM/VEX_map2.json    |   2 +-
+ .../FlagM/VEX_map_group.json                  |   2 +-
+ .../FlagM/x87-Crysis2Max-fmodel.json          |   2 +-
+ .../FlagM/x87-HalfLife.json                   |   2 +-
+ .../FlagM/x87-Oblivion.json                   |   2 +-
+ .../FlagM/x87-Psychonauts.json                |   2 +-
+ unittests/InstructionCountCI/FlagM/x87.json   |   2 +-
+ .../FlagM/x87_f64-Crysis2Max-fmodel.json      |   2 +-
+ .../FlagM/x87_f64-HalfLife.json               |   2 +-
+ .../FlagM/x87_f64-Oblivion.json               |   2 +-
+ .../FlagM/x87_f64-Psychonauts.json            |   2 +-
+ .../InstructionCountCI/FlagM/x87_f64.json     |   2 +-
+ unittests/InstructionCountCI/H0F38.json       |   2 +-
+ unittests/InstructionCountCI/H0F3A.json       |   2 +-
+ .../InstructionCountCI/H0F3A_SVE128.json      |   2 +-
+ .../InstructionCountCI/MOPS/Primary.json      |   2 +-
+ unittests/InstructionCountCI/Primary.json     |   2 +-
+ .../InstructionCountCI/PrimaryGroup.json      |   2 +-
+ .../InstructionCountCI/Primary_32Bit.json     |   2 +-
+ unittests/InstructionCountCI/RPRES/DDD.json   |   2 +-
+ .../InstructionCountCI/RPRES/Secondary.json   |   2 +-
+ .../RPRES/Secondary_REP_AFP.json              |   2 +-
+ .../RPRES/VEX_map1_AFP.json                   |   2 +-
+ unittests/InstructionCountCI/Repeat.json      |   2 +-
+ .../InstructionCountCI/SSE42_Strings.json     |   2 +-
+ unittests/InstructionCountCI/Secondary.json   |   2 +-
+ .../InstructionCountCI/SecondaryGroup.json    |   2 +-
+ .../InstructionCountCI/SecondaryModRM.json    |   2 +-
+ .../InstructionCountCI/Secondary_32Bit.json   |   2 +-
+ .../InstructionCountCI/Secondary_OpSize.json  |  20 +-
+ .../Secondary_OpSize_FCMA.json                |   2 +-
+ .../Secondary_OpSize_SVE128.json              |   2 +-
+ .../Secondary_OpSize_SVE256.json              |   2 +-
+ .../InstructionCountCI/Secondary_REP.json     |   2 +-
+ .../InstructionCountCI/Secondary_REPNE.json   |   2 +-
+ .../Secondary_REPNE_FCMA.json                 |   2 +-
+ .../Secondary_REPNE_SVE128.json               |   2 +-
+ .../Secondary_REP_FRINTTS.json                |   2 +-
+ .../InstructionCountCI/Secondary_SVE128.json  |   2 +-
+ unittests/InstructionCountCI/VEX_map1.json    |  56 ++--
+ .../InstructionCountCI/VEX_map1_FCMA.json     |   2 +-
+ .../InstructionCountCI/VEX_map1_FRINTTS.json  |   2 +-
+ unittests/InstructionCountCI/VEX_map2.json    |   2 +-
+ .../InstructionCountCI/VEX_map2_DOTPROD.json  |   2 +-
+ .../InstructionCountCI/VEX_map2_I8MM.json     |   2 +-
+ .../VEX_map2_svebitperm.json                  |   2 +-
+ unittests/InstructionCountCI/VEX_map3.json    |   2 +-
+ .../InstructionCountCI/VEX_map_group.json     |   2 +-
+ unittests/InstructionCountCI/X87ldst-SVE.json |   2 +-
+ unittests/InstructionCountCI/x87.json         |   2 +-
+ unittests/InstructionCountCI/x87_32Bit.json   |   2 +-
+ unittests/InstructionCountCI/x87_f64.json     |   2 +-
+ .../InstructionCountCI/x87_f64_32Bit.json     |   2 +-
+ 131 files changed, 875 insertions(+), 270 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 29c2ff6..c4b9c3a 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1098,6 +1098,30 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return HostCode;
+   }
+ 
++  auto CollectUnregisteredPages = [](LookupCache* Cache, const auto& Pages) {
++    SmallInlineVector<uint64_t, 8> UnregisteredPages;
++    bool AnyMayBeRegistered = false;
++    for (auto CodePage : Pages) {
++      if (Cache->HasProtectedCodePage(CodePage)) {
++        AnyMayBeRegistered = true;
++        break;
++      }
++    }
++    if (AnyMayBeRegistered) {
++      auto rlk = Cache->AcquireReadLock();
++      for (auto CodePage : Pages) {
++        if (!Cache->HasBlockExecutableRange(CodePage, rlk)) {
++          UnregisteredPages.push_back(CodePage);
++        }
++      }
++    } else {
++      for (auto CodePage : Pages) {
++        UnregisteredPages.push_back(CodePage);
++      }
++    }
++    return UnregisteredPages;
++  };
++
+   auto [RangeInfo, Region] = (DiskCache.IsReadingDiskCache() || CodeMapWriter) ?
+                                SyscallHandler->QueryExecutableRangeAndFileSection(Thread, GuestRIP) :
+                                HLE::ExecutableRangeAndSection {};
+@@ -1112,16 +1136,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     if (DiskCacheHit && !DiskCache.IsValidating()) {
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit.HostCode);
+       if (LoadedCode.BlockBegin) {
+-        // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
+-        SmallInlineVector<uint64_t, 8> UnregisteredPages;
+-        {
+-          auto rlk = Thread->LookupCache->AcquireReadLock();
+-          for (auto& CodePage : Hit.GuestPages) {
+-            if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
+-              UnregisteredPages.push_back(CodePage);
+-            }
+-          }
+-        }
++        // Phase 1: Collect unregistered pages (skipping read lock when bloom guarantees none are registered),
++        // then protect outside lock before publishing.
++        auto UnregisteredPages = CollectUnregisteredPages(Thread->LookupCache.get(), Hit.GuestPages);
+         // Protect before publishing, see the comment at the JIT path below.
+         MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
+ 
+@@ -1235,15 +1252,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     // CodeInvalidationMutex exclusively.
+     CodePages.assign_range(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+ 
+-    SmallInlineVector<uint64_t, 8> UnregisteredPages;
+-    {
+-      auto rlk = Thread->LookupCache->AcquireReadLock();
+-      for (auto CodePage : BlockInfo->CodePages) {
+-        if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
+-          UnregisteredPages.push_back(CodePage);
+-        }
+-      }
+-    }
++    auto UnregisteredPages = CollectUnregisteredPages(Thread->LookupCache.get(), BlockInfo->CodePages);
+     MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index a7e05c3..9e4a09f 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -337,7 +337,8 @@ namespace DiskCache {
+   // Revision 4: classify OP_TESTZ, expand FoldBranch (UGT/ULE, cfinv peel, zero-extended <32b), L1 hash, and RSB pairing.
+   // Revision 5: emit inner-shareable dmb ish* barriers for x86 fences.
+   // Revision 6: optimize SHUFOpImpl same-source shuffles + SVE256 128-bit identity truncation and expand 32-bit KillMove ops.
+-  static constexpr uint16_t FormatVersion = 0x8000 | (6 << 8) | 43;
++  // Revision 7: fast-path syscall trampoline, PTEST/VTESTP self-test, DPPS 2D/3D zero-mask, 4-byte shuffles, and SyscallOp flags.
++  static constexpr uint16_t FormatVersion = 0x8000 | (7 << 8) | 43;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 376ad8d..6abb30d 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -79,6 +79,14 @@ void Dispatcher::EmitDispatcher() {
+ #else
+   constexpr bool UseFastL3Lookup = false;
+ #endif
++  ARMEmitter::ForwardLabel l_FastSyscallPtraceStatePtr;
++  const auto FastSyscall =
++    CTX->SyscallHandler ? CTX->SyscallHandler->GetFastSyscallInfo() : FEXCore::HLE::SyscallHandler::FastSyscallInfo {};
++#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && !defined(ARCHITECTURE_arm64ec)
++  const bool EmitFastSyscall = CTX->Config.Is64BitMode() && FastSyscall.SyscallMap && FastSyscall.SyscallMapSize > 0;
++#else
++  constexpr bool EmitFastSyscall = false;
++#endif
+ 
+   // Push all the register we need to save
+   PushCalleeSavedRegisters();
+@@ -672,38 +680,45 @@ void Dispatcher::EmitDispatcher() {
+   }
+ 
+   {
+-    // All dynamic and static registers are spilled coming in to this handler.
+-    // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
++    // Static and dynamic registers remain live coming into ThreadDispatchSyscallHandler.
++    // Verified pure 1:1 passthrough syscalls in 64-bit mode execute inline via svc #0 after
++    // spilling only overlapping x4/x5/x8; everything else falls through to SlowPath.
+     ThreadDispatchSyscallHandler = GetCursorAddress<uint64_t>();
+ 
+-    // Store in the state that we are in a syscall
+-    // 16bit LoadConstant to be a single instruction
+-    // This gives the signal handler a value to check to see if we are in a syscall at all
+-    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF);
+-    str(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++    auto EmitSlowSyscallBody = [&](ARMEmitter::BiDirectionalLabel* PostSyscallLookupTarget) {
++      SlowSyscallSpillBegin = GetCursorAddress<uint64_t>();
++      SpillStaticRegs(TMP1);
+ 
+-    ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
+-    ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
+-    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
++      // Store in the state that we are in a syscall.
++      // 16bit LoadConstant to be a single instruction.
++      LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF);
++      str(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++      SlowSyscallSpillEnd = GetCursorAddress<uint64_t>();
+ 
+-    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+-      GenerateIndirectRuntimeCall<uint64_t, void*, void*, void*>(ARMEmitter::Reg::r3);
+-    } else {
+-      blr(ARMEmitter::Reg::r3);
+-    }
++      ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
++      ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
+ 
+-    // Fix the stack and any values that were stepped on
+-    // Syscall result is in any static register that the frontend desired.
+-    FillStaticRegs({
+-      .OptionalReg = ARMEmitter::Reg::r1,
+-      .OptionalReg2 = ARMEmitter::Reg::r2,
+-    });
++      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++        GenerateIndirectRuntimeCall<uint64_t, void*, void*, void*>(ARMEmitter::Reg::r3);
++      } else {
++        blr(ARMEmitter::Reg::r3);
++      }
+ 
+-    // Now the registers we've spilled are back in their original host registers
+-    // We can safely claim we are no longer in a syscall
+-    str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++      // Fix the stack and any values that were stepped on.
++      FillStaticRegs({
++        .OptionalReg = ARMEmitter::Reg::r1,
++        .OptionalReg2 = ARMEmitter::Reg::r2,
++      });
+ 
+-    {
++      // Now the registers we've spilled are back in their original host registers.
++      str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++      if (PostSyscallLookupTarget) {
++        (void)b(PostSyscallLookupTarget);
++      }
++    };
++
++    auto EmitPostSyscallL1Lookup = [&]() {
+       PostSyscallL1LookupAddress = GetCursorAddress<uint64_t>();
+       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+@@ -722,6 +737,125 @@ void Dispatcher::EmitDispatcher() {
+       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+       br(TMP2);
+       PostSyscallL1LookupEnd = GetCursorAddress<uint64_t>();
++    };
++
++    if (EmitFastSyscall) {
++      constexpr uint32_t FastSyscallSpillMask = (1U << 4) | (1U << 5) | (1U << 8);
++      LOGMAN_THROW_A_FMT(StaticRegisters[X86State::REG_RAX].Idx() == 4 && StaticRegisters[X86State::REG_RDX].Idx() == 5 &&
++                           StaticRegisters[X86State::REG_RSP].Idx() == 8,
++                         "Unexpected x64 SRA register mapping for fast syscall trampoline");
++
++      ARMEmitter::ForwardLabel l_SlowPath;
++      ARMEmitter::ForwardLabel l_SlowPathRestoreNZCV;
++      ARMEmitter::BiDirectionalLabel l_PostSyscallL1Lookup {};
++
++      FastSyscallBegin = GetCursorAddress<uint64_t>();
++
++      // 1. Check per-thread FastSyscallMap (nulled when seccomp filters are active).
++      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, FastSyscallMap));
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_SlowPath);
++
++      // 2. Check ptrace emulation tracee active: (SyscallStops | Attached | FlushLen) != 0.
++      if (FastSyscall.PtraceStatePtr) {
++        ldr(TMP2, &l_FastSyscallPtraceStatePtr);
++        ldr(TMP2, TMP2, 0);
++        ldr(TMP3, TMP2, FastSyscall.PtraceSyscallStopsOffset);
++        ldr(TMP4, TMP2, FastSyscall.PtraceAttachedOffset);
++        orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4);
++        ldr(TMP4, TMP2, FastSyscall.PtraceFlushLenOffset);
++        orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4);
++        (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_SlowPath);
++      }
++
++      // Preserve live guest NZCV before Steps 3 & 4 execute cmp instructions.
++      mrs(TMP2, ARMEmitter::SystemRegister::NZCV);
++      str(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
++      FastSyscallNZCVSpilledBegin = GetCursorAddress<uint64_t>();
++
++      // 3. Check syscall number bounds and look up ARM64 syscall number (-1 -> SlowPath).
++      const auto RaxReg = StaticRegisters[X86State::REG_RAX];
++      const auto RdxReg = StaticRegisters[X86State::REG_RDX];
++      const auto RspReg = StaticRegisters[X86State::REG_RSP];
++      const auto RdiReg = StaticRegisters[X86State::REG_RDI];
++      const auto RsiReg = StaticRegisters[X86State::REG_RSI];
++      const auto R10Reg = StaticRegisters[X86State::REG_R10];
++      const auto R8Reg = StaticRegisters[X86State::REG_R8];
++      const auto R9Reg = StaticRegisters[X86State::REG_R9];
++
++      if (ARMEmitter::IsImmAddSub(FastSyscall.SyscallMapSize)) {
++        cmp(ARMEmitter::Size::i64Bit, RaxReg, static_cast<uint32_t>(FastSyscall.SyscallMapSize));
++      } else {
++        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, FastSyscall.SyscallMapSize);
++        cmp(ARMEmitter::Size::i64Bit, RaxReg, TMP2);
++      }
++      (void)b(ARMEmitter::Condition::CC_HS, &l_SlowPathRestoreNZCV);
++
++      ldrsh(TMP1, TMP1, RaxReg, ARMEmitter::ExtendedType::LSL_64, 1);
++      (void)tbnz(TMP1, 63, &l_SlowPathRestoreNZCV);
++
++      // 4. Verify guest PostSyscallRIP is within allowed SUD range (when SUD is disabled, SUDAllowLength is ~0ULL).
++      ldr(TMP2, STATE_PTR(CpuStateFrame, State.rip));
++      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 2);
++      ldr(TMP3, STATE_PTR(CpuStateFrame, SUDAllowOffset));
++      ldr(TMP4, STATE_PTR(CpuStateFrame, SUDAllowLength));
++      sub(ARMEmitter::Size::i64Bit, TMP3, TMP2, TMP3);
++      cmp(ARMEmitter::Size::i64Bit, TMP3, TMP4);
++      (void)b(ARMEmitter::Condition::CC_HS, &l_SlowPathRestoreNZCV);
++
++      // Restore guest NZCV before svc #0 so signals interrupting svc #0 and PostSyscallL1Lookup observe exact guest NZCV.
++      ldr(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
++      msr(ARMEmitter::SystemRegister::NZCV, TMP2);
++      FastSyscallNZCVSpilledEnd = GetCursorAddress<uint64_t>();
++
++      // 5. Spill only overlapping x4 (RAX), x5 (RDX), x8 (RSP) and publish InSyscallInfo = 0x0130.
++      SpillStaticRegs(TMP2, {
++                              .GPRSpillMask = FastSyscallSpillMask,
++                              .FPRs = false,
++                              .NZCV = false,
++                              .FPCR = false,
++                              .CallRetSP = false,
++                            });
++      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, FastSyscallSpillMask);
++      str(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++
++      // 6. Marshal ARM64 syscall number & arguments (copy Rdx/x5 before overwriting x5 with R9).
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r8, TMP1);
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, RdiReg);
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, RsiReg);
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, RdxReg);
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r3, R10Reg);
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r4, R8Reg);
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r5, R9Reg);
++
++      svc(0);
++
++      // 7. Compute PostSyscallRIP before committing RAX + RIP while InSyscallInfo == 0x0130 for atomic signal visibility.
++      ldr(TMP2, STATE_PTR(CpuStateFrame, State.rip));
++      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 2);
++      str(ARMEmitter::XReg::x0, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, X86State::REG_RAX));
++      str(TMP2, STATE_PTR(CpuStateFrame, State.rip));
++
++      // 8. Restore live RAX, RDX, RSP and clear InSyscallInfo before entering PostSyscallL1Lookup.
++      mov(ARMEmitter::Size::i64Bit, RaxReg, ARMEmitter::XReg::x0);
++      ldr(RdxReg.X(), STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, X86State::REG_RDX));
++      ldr(RspReg.X(), STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, X86State::REG_RSP));
++      str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++      FastSyscallEnd = GetCursorAddress<uint64_t>();
++
++      (void)Bind(&l_PostSyscallL1Lookup);
++      EmitPostSyscallL1Lookup();
++
++      (void)Bind(&l_SlowPathRestoreNZCV);
++      SlowSyscallNZCVRestoreBegin = GetCursorAddress<uint64_t>();
++      ldr(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
++      msr(ARMEmitter::SystemRegister::NZCV, TMP2);
++      SlowSyscallNZCVRestoreEnd = GetCursorAddress<uint64_t>();
++
++      (void)Bind(&l_SlowPath);
++      EmitSlowSyscallBody(&l_PostSyscallL1Lookup);
++    } else {
++      EmitSlowSyscallBody(nullptr);
++      EmitPostSyscallL1Lookup();
+     }
+   }
+ 
+@@ -807,6 +941,10 @@ void Dispatcher::EmitDispatcher() {
+     dc64(reinterpret_cast<uint64_t>(&FEXCore::Context::ContextImpl::LookupExistingBlockFast));
+   }
+ #endif
++  if (EmitFastSyscall && FastSyscall.PtraceStatePtr) {
++    (void)Bind(&l_FastSyscallPtraceStatePtr);
++    dc64(reinterpret_cast<uint64_t>(FastSyscall.PtraceStatePtr));
++  }
+ 
+   Start = reinterpret_cast<uint64_t>(DispatchPtr);
+   End = GetCursorAddress<uint64_t>();
+@@ -2821,7 +2959,9 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) {
+   // Setup dispatcher specific pointers that need to be accessed from JIT code
+   {
+-    auto& Ptrs = Thread->CurrentFrame->Pointers;
++    auto& Frame = Thread->CurrentFrame;
++    Frame->FastSyscallMap = CTX->SyscallHandler ? CTX->SyscallHandler->GetFastSyscallInfo().SyscallMap : nullptr;
++    auto& Ptrs = Frame->Pointers;
+ 
+     Ptrs.DispatcherLoopTop = AbsoluteLoopTopAddress;
+     Ptrs.DispatcherLoopTopFillSRA = AbsoluteLoopTopAddressFillSRA;
+@@ -2905,6 +3045,14 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
+     .PostSyscallL1LookupEnd = PostSyscallL1LookupEnd,
+     .DispatcherF64HelpersBegin = DispatcherF64HelpersBegin,
+     .DispatcherF64HelpersEnd = DispatcherF64HelpersEnd,
++    .FastSyscallBegin = FastSyscallBegin,
++    .FastSyscallEnd = FastSyscallEnd,
++    .FastSyscallNZCVSpilledBegin = FastSyscallNZCVSpilledBegin,
++    .FastSyscallNZCVSpilledEnd = FastSyscallNZCVSpilledEnd,
++    .SlowSyscallNZCVRestoreBegin = SlowSyscallNZCVRestoreBegin,
++    .SlowSyscallNZCVRestoreEnd = SlowSyscallNZCVRestoreEnd,
++    .SlowSyscallSpillBegin = SlowSyscallSpillBegin,
++    .SlowSyscallSpillEnd = SlowSyscallSpillEnd,
+ 
+     // SRA information.
+     .SRAGPRCount = GPRCount,
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index cd9c766..93db5bf 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -103,6 +103,14 @@ private:
+   uint64_t PostSyscallL1LookupEnd {};
+   uint64_t DispatcherF64HelpersBegin {};
+   uint64_t DispatcherF64HelpersEnd {};
++  uint64_t FastSyscallBegin {};
++  uint64_t FastSyscallEnd {};
++  uint64_t FastSyscallNZCVSpilledBegin {};
++  uint64_t FastSyscallNZCVSpilledEnd {};
++  uint64_t SlowSyscallNZCVRestoreBegin {};
++  uint64_t SlowSyscallNZCVRestoreEnd {};
++  uint64_t SlowSyscallSpillBegin {};
++  uint64_t SlowSyscallSpillEnd {};
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 383c1ae..9547b31 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -308,13 +308,11 @@ DEF_OP(CondJump) {
+ }
+ 
+ DEF_OP(Syscall) {
+-  SpillStaticRegs(TMP1);
+-
+   // The dispatcher continues to the next block, which allocates its own spill slots;
+   // release this block's spill slots first, matching ExitFunction.
+   ResetStack();
+ 
+-  // Jump to the syscall dispatch handler. We won't return after this.
++  // Jump to the syscall dispatch handler. Static registers remain live until SlowPath spills them.
+   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchSyscallHandler));
+   br(TMP1);
+ }
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 9db3a06..75d925b 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -117,9 +117,10 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
+   BlockLinks_mbr.release();
+   // Allocate a new pointer from the BlockLinks pma again.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+-  // All code is gone, clear the block list, CodePages, and FastL3Table
++  // All code is gone, clear the block list, CodePages, ProtectedCodePageBloom, and FastL3Table
+   BlockList.clear();
+   CodePages.clear();
++  ClearProtectedCodePages();
+   FastL3Clear();
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 980f4f6..fa500ce 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -326,11 +326,17 @@ struct GuestToHostMap {
+       auto& CodePage = CodePages[CurrentPage];
+       rv |= CodePage.empty();
+       CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
++      MarkProtectedCodePage(CurrentPage << 12);
+     }
+ 
+     return rv;
+   }
+ 
++  bool HasProtectedCodePage(uint64_t PageAddr) const {
++    const size_t Bit = ProtectedCodePageBit(PageAddr);
++    return (ProtectedCodePageBloom[Bit >> 6].load(std::memory_order_acquire) & (1ULL << (Bit & 63))) != 0;
++  }
++
+   void ClearCache(const LookupCacheWriteLockToken&);
+ 
+ private:
+@@ -460,6 +466,25 @@ private:
+     FastL3WriteEnd(Seq);
+   }
+ 
++  static constexpr size_t PROTECTED_CODE_BLOOM_WORDS = 1024;
++  static constexpr size_t PROTECTED_CODE_BLOOM_BITS = PROTECTED_CODE_BLOOM_WORDS * 64;
++  std::array<std::atomic<uint64_t>, PROTECTED_CODE_BLOOM_WORDS> ProtectedCodePageBloom {};
++
++  static size_t ProtectedCodePageBit(uint64_t PageAddr) {
++    return static_cast<size_t>(((PageAddr >> 12) ^ (PageAddr >> 28)) & (PROTECTED_CODE_BLOOM_BITS - 1));
++  }
++
++  void MarkProtectedCodePage(uint64_t PageAddr) {
++    const size_t Bit = ProtectedCodePageBit(PageAddr);
++    ProtectedCodePageBloom[Bit >> 6].fetch_or(1ULL << (Bit & 63), std::memory_order_release);
++  }
++
++  void ClearProtectedCodePages() {
++    for (auto& Word : ProtectedCodePageBloom) {
++      Word.store(0, std::memory_order_relaxed);
++    }
++  }
++
+   void FastL3Clear() {
+     const uint64_t Seq = FastL3WriteBegin();
+     FastL3ActiveTable.store(nullptr, std::memory_order_release);
+@@ -566,6 +591,10 @@ public:
+ 
+ 
+ 
++  bool HasProtectedCodePage(uint64_t Page) const {
++    return Shared->HasProtectedCodePage(Page);
++  }
++
+   // Returns true if the page already holds translated code. SMC tracking write-protects a page before its first block
+   // is published with AddBlockExecutableRange, so a page that holds code is protected (or verified) already.
+   bool HasBlockExecutableRange(uint64_t Page, const LookupCacheReadLockToken& lk) const {
+@@ -681,20 +710,7 @@ public:
+     }
+ 
+     if (!NeedsCallRetFlush && Result.InvalidatedEntries.empty()) {
+-      const uint64_t StartPage = Start >> 12;
+-      const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
+-      const uint64_t EndPage = Last >> 12;
+-      const uint64_t PageCount = EndPage - StartPage + 1;
+-      if (PageCount <= 64) {
+-        for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
+-          if (HasTouchedCodePage(Page)) {
+-            NeedsCallRetFlush = true;
+-            break;
+-          }
+-        }
+-      } else {
+-        NeedsCallRetFlush = true;
+-      }
++      NeedsCallRetFlush = MayHaveTouchedRange(Start, Length);
+     }
+ 
+     return NeedsCallRetFlush;
+@@ -882,6 +898,25 @@ private:
+     return (TouchedCodePageBloom[Bit >> 6] & (1ULL << (Bit & 63))) != 0;
+   }
+ 
++  bool MayHaveTouchedRange(uint64_t Start, uint64_t Length) const {
++    if (!TouchedAnyCode || Length == 0) {
++      return false;
++    }
++    const uint64_t StartPage = Start >> 12;
++    const uint64_t Last = (Length - 1) > (UINT64_MAX - Start) ? UINT64_MAX : Start + (Length - 1);
++    const uint64_t EndPage = Last >> 12;
++    const uint64_t PageCount = EndPage - StartPage + 1;
++    if (PageCount > 64) {
++      return true;
++    }
++    for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
++      if (HasTouchedCodePage(Page)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
+   void ClearTouchedCodePages() {
+     if (TouchedAnyCode) {
+       std::memset(TouchedCodePageBloom, 0, sizeof(TouchedCodePageBloom));
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index e43b67d..7c3d16f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -47,9 +47,6 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
+     // If this is the `Syscall` instruction rather than `int 0x80` then we need to do some additional work.
+     // RCX = RIP after this instruction
+     // R11 = EFlags
+-    // Calculate flags.
+-    CalculateDeferredFlags();
+-
+     auto RFLAG = GetPackedRFLAG();
+     StoreGPRRegister(X86State::REG_R11, RFLAG, OpSize::i64Bit);
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+index f978115..c165304 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+@@ -1418,7 +1418,10 @@ void OpDispatchBuilder::AVX128_VPERMILImm(OpcodeArgs, IR::OpSize ElementSize) {
+   const auto Selector = Op->Src[1].Literal() & 0xFF;
+   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+ 
+-  RefPair Result = AVX128_Zext(LoadZeroVector(OpSize::i128Bit));
++  RefPair Result {};
++  if (Is128Bit) {
++    Result.High = LoadZeroVector(OpSize::i128Bit);
++  }
+ 
+   if (ElementSize == OpSize::i64Bit) {
+     auto DoSwizzle64 = [this](Ref Src, uint8_t Selector) -> Ref {
+@@ -1751,12 +1754,25 @@ void OpDispatchBuilder::AVX128_VTESTP(OpcodeArgs, IR::OpSize ElementSize) {
+     return;
+   }
+ 
++  const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
++  if (Src1.Low == Src2.Low && Src1.High == Src2.High) {
++    // Self-test: (~Src) & Src == 0 -> CF = 1 (CFInverted = true with C = 0).
++    // ZF = 1 iff no element sign bit is set across low/high lanes.
++    auto OrSign = _VOr(OpSize::i128Bit, Src1.Low, Src1.High);
++    auto ShiftSign = _VUShrI(OpSize::i128Bit, ElementSize, OrSign, ElementSizeInBits - 1);
++    auto MaxSign = _VUMaxV(OpSize::i128Bit, OpSize::i16Bit, ShiftSign);
++    auto SignGPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, MaxSign, 0);
++    HandleNZ00Write();
++    _TestNZ(OpSize::i32Bit, SignGPR, SignGPR);
++    CarryInvert();
++    ZeroPF_AF();
++    return;
++  }
++
+   // For 256-bit, we need to split up the operation. This is nontrivial.
+   // Let's go the simple route here.
+   Ref ZF, CFInv;
+ 
+-  const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
+-
+   {
+     // Calculate ZF first.
+     auto AndLow = _VAnd(OpSize::i128Bit, Src2.Low, Src1.Low);
+@@ -1817,6 +1833,19 @@ void OpDispatchBuilder::AVX128_PTest(OpcodeArgs) {
+     return;
+   }
+ 
++  if (Src1.Low == Src2.Low && Src1.High == Src2.High) {
++    // Self-test: (~Src) & Src == 0 -> CF = 1 (CFInverted = true with C = 0).
++    // ZF = (Src == 0), SF = OF = PF = AF = 0.
++    Ref Max = _VUMax(OpSize::i128Bit, OpSize::i16Bit, Src1.Low, Src1.High);
++    Max = _VUMaxV(OpSize::i128Bit, OpSize::i16Bit, Max);
++    Max = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, Max, 0);
++    HandleNZ00Write();
++    _TestNZ(OpSize::i32Bit, Max, Max);
++    CarryInvert();
++    ZeroPF_AF();
++    return;
++  }
++
+   // For 256-bit, we need to unroll. This is nontrivial.
+   Ref Test1Low = _VAnd(OpSize::i128Bit, Src1.Low, Src2.Low);
+   Ref Test2Low = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index 8c813ca..5be1455 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -1514,10 +1514,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle)
+     return _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, Shuffle & 0b11);
+   }
+   case 0b00'00'10'10: {
+-    // Weird reverse low elements and broadcast to each half of the register
+-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
+-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
++    // [2, 2, 0, 0]
++    Ref Tmp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 8);
+   }
+   case 0b00'00'11'10: {
+     // First element duplicated and shifted in to the top.
+@@ -1590,10 +1589,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle)
+     return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+   }
+   case 0b01'01'11'11: {
+-    ///< Weird reverse odd elements and broadcast to each half of the register
+-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+-    Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
+-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
++    // [3, 3, 1, 1]
++    Ref Tmp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 8);
+   }
+   case 0b01'10'01'10: {
+     ///< Weird middle elements swizzle plus broadcast
+@@ -1642,11 +1640,9 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle)
+     Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+     return _VZip(OpSize::i128Bit, OpSize::i64Bit, Tmp, Tmp);
+   }
+-  case 0b10'10'00'00: {
+-    ///< Broadcast even elements to each half of the register
+-    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+-  }
++  case 0b10'10'00'00:
++    ///< Broadcast even elements to each half of the register: [0, 0, 2, 2]
++    return _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+   case 0b10'10'01'01: {
+     ///< Broadcast middle elements to each half of the register
+     Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
+@@ -1706,15 +1702,200 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle)
+     Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Tmp);
+     return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+   }
+-  case 0b11'11'01'01: {
+-    ///< Broadcast odd elements to each half of the register
+-    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+-    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
+-  }
++  case 0b11'11'01'01:
++    ///< Broadcast odd elements to each half of the register: [1, 1, 3, 3]
++    return _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+   case 0b11'11'10'10:
+     ///< Broadcast top two elements to each half of the register
+     return _VZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
++  case 0b00'00'01'01: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
++  }
++  case 0b00'00'11'01: {
++    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 0);
++    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Dup);
++  }
++  case 0b00'00'11'11: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VZip2(OpSize::i128Bit, OpSize::i32Bit, Tmp, Tmp);
++  }
++  case 0b00'01'11'10: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 8);
++  }
++  case 0b00'10'00'11: {
++    Ref Tmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 12);
++  }
++  case 0b00'10'11'00: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 4);
++  }
++  case 0b00'10'11'01: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Tmp);
++  }
++  case 0b00'11'01'00: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
++    return _VZip(OpSize::i128Bit, OpSize::i64Bit, Src, Tmp);
++  }
++  case 0b00'11'01'11: {
++    Ref Tmp = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 4);
++  }
++  case 0b00'11'11'10: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VZip2(OpSize::i128Bit, OpSize::i64Bit, Src, Tmp);
++  }
++  case 0b01'00'00'11: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 8);
++  }
++  case 0b01'00'10'01: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VZip(OpSize::i128Bit, OpSize::i64Bit, Tmp, Src);
++  }
++  case 0b01'00'10'11: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Tmp, 8);
++  }
++  case 0b01'10'11'00: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 4);
++  }
++  case 0b01'11'10'00: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
++    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Tmp);
++  }
++  case 0b10'00'01'01: {
++    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 1);
++    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Dup, Src);
++  }
++  case 0b10'00'01'11: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
++    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Src);
++  }
++  case 0b10'00'11'01: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Tmp, Src);
++  }
++  case 0b10'00'11'11: {
++    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 3);
++    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Dup, Src);
++  }
++  case 0b10'01'01'00: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VZip(OpSize::i128Bit, OpSize::i64Bit, Src, Tmp);
++  }
++  case 0b10'01'11'10: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 8);
++  }
++  case 0b10'10'11'01: {
++    Ref Dup = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, 2);
++    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Dup);
++  }
++  case 0b11'00'01'10: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 12);
++  }
++  case 0b11'00'01'11: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Src, 12);
++  }
++  case 0b11'01'00'10: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Tmp, Src);
++  }
++  case 0b11'01'10'00: {
++    Ref Tmp = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src);
++    return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Tmp);
++  }
++  case 0b11'10'00'11: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 4);
++    return _VZip2(OpSize::i128Bit, OpSize::i64Bit, Tmp, Src);
++  }
++  case 0b11'10'10'01: {
++    Ref Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 12);
++    return _VZip2(OpSize::i128Bit, OpSize::i64Bit, Tmp, Src);
++  }
+   default: {
++    const auto LaneDiffMask = [Shuffle](uint8_t BasePattern) -> uint32_t {
++      uint32_t Mask = 0;
++      for (uint32_t i = 0; i < 4; ++i) {
++        if (((Shuffle >> (2 * i)) & 0b11) != ((BasePattern >> (2 * i)) & 0b11)) {
++          Mask |= (1U << i);
++        }
++      }
++      return Mask;
++    };
++
++    // 1-op single-element insert from Src.
++    if (const uint32_t Diff = LaneDiffMask(IdentityCopy); std::has_single_bit(Diff)) {
++      const uint32_t DestIdx = std::countr_zero(Diff);
++      const uint32_t SrcIdx = (Shuffle >> (2 * DestIdx)) & 0b11;
++      return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, DestIdx, SrcIdx, Src, Src);
++    }
++
++    // 2-op: 1-op NEON base transform followed by single-element insert from Src.
++    enum class BaseOp : uint8_t {
++      Dup32,
++      Dup64,
++      Rev64,
++      Ext,
++      Zip1,
++      Zip2,
++      UnZip1,
++      UnZip2,
++      Trn1,
++      Trn2,
++    };
++    struct BaseTransform {
++      uint8_t Pattern;
++      BaseOp Kind;
++      uint8_t Param;
++    };
++    static constexpr std::array<BaseTransform, 16> BaseTransforms {{
++      {0b00'00'00'00, BaseOp::Dup32, 0},
++      {0b01'01'01'01, BaseOp::Dup32, 1},
++      {0b10'10'10'10, BaseOp::Dup32, 2},
++      {0b11'11'11'11, BaseOp::Dup32, 3},
++      {0b01'00'01'00, BaseOp::Dup64, 0},
++      {0b11'10'11'10, BaseOp::Dup64, 1},
++      {0b10'11'00'01, BaseOp::Rev64, 0},
++      {0b00'11'10'01, BaseOp::Ext, 4},
++      {0b01'00'11'10, BaseOp::Ext, 8},
++      {0b10'01'00'11, BaseOp::Ext, 12},
++      {0b01'01'00'00, BaseOp::Zip1, 0},
++      {0b11'11'10'10, BaseOp::Zip2, 0},
++      {0b10'00'10'00, BaseOp::UnZip1, 0},
++      {0b11'01'11'01, BaseOp::UnZip2, 0},
++      {0b10'10'00'00, BaseOp::Trn1, 0},
++      {0b11'11'01'01, BaseOp::Trn2, 0},
++    }};
++
++    for (const auto& BT : BaseTransforms) {
++      if (const uint32_t Diff = LaneDiffMask(BT.Pattern); std::has_single_bit(Diff)) {
++        Ref Base {};
++        switch (BT.Kind) {
++        case BaseOp::Dup32: Base = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src, BT.Param); break;
++        case BaseOp::Dup64: Base = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src, BT.Param); break;
++        case BaseOp::Rev64: Base = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Src); break;
++        case BaseOp::Ext: Base = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, BT.Param); break;
++        case BaseOp::Zip1: Base = _VZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
++        case BaseOp::Zip2: Base = _VZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
++        case BaseOp::UnZip1: Base = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
++        case BaseOp::UnZip2: Base = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
++        case BaseOp::Trn1: Base = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
++        case BaseOp::Trn2: Base = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, Src, Src); break;
++        }
++        const uint32_t DestIdx = std::countr_zero(Diff);
++        const uint32_t SrcIdx = (Shuffle >> (2 * DestIdx)) & 0b11;
++        return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, DestIdx, SrcIdx, Base, Src);
++      }
++    }
++
+     // PSHUFD needs to scale index by 16.
+     auto LookupIndexes =
+       LoadAndCacheIndexedNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD, Shuffle * 16);
+@@ -4475,6 +4656,18 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
+ }
+ 
+ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
++  if (Dest == Src) {
++    // Self-test: (~Dest) & Dest == 0 -> CF = 1 (CFInverted = true with C = 0).
++    // ZF = (Dest == 0), SF = OF = PF = AF = 0.
++    Ref Max = _VUMaxV(Size, OpSize::i16Bit, Dest);
++    Max = _VExtractToGPR(Size, OpSize::i16Bit, Max, 0);
++    HandleNZ00Write();
++    _TestNZ(OpSize::i32Bit, Max, Max);
++    CarryInvert();
++    ZeroPF_AF();
++    return;
++  }
++
+   Ref Test1 = _VAnd(Size, Dest, Src);
+   Ref Test2 = _VAndn(Size, Src, Dest);
+ 
+@@ -4506,6 +4699,20 @@ void OpDispatchBuilder::PTestOp(OpcodeArgs) {
+ void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref Src1, Ref Src2) {
+   LOGMAN_THROW_A_FMT(ElementSize >= IR::OpSize::i8Bit && ElementSize <= IR::OpSize::i64Bit, "Invalid size");
+   const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
++
++  if (Src1 == Src2) {
++    // Self-test: (~Src) & Src == 0 -> CF = 1 (CFInverted = true with C = 0).
++    // ZF = 1 iff no element sign bit is set.
++    Ref Shift = _VUShrI(SrcSize, ElementSize, Src1, ElementSizeInBits - 1);
++    Ref Max = _VUMaxV(SrcSize, OpSize::i16Bit, Shift);
++    Ref SignGPR = _VExtractToGPR(SrcSize, OpSize::i16Bit, Max, 0);
++    HandleNZ00Write();
++    _TestNZ(OpSize::i32Bit, SignGPR, SignGPR);
++    CarryInvert();
++    ZeroPF_AF();
++    return;
++  }
++
+   const auto MaskConstant = uint64_t {1} << (ElementSizeInBits - 1);
+ 
+   Ref Mask = _VDupFromGPR(SrcSize, ElementSize, Constant(MaskConstant));
+@@ -4616,8 +4823,23 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
+ 
+   // Now mask results based on IndexMask.
+   if (SrcMask != SizeMask) {
+-    auto InputMask = LoadAndCacheIndexedNamedVectorConstant(DstSize, NamedIndexMask, SrcMask * 16);
+-    Temp = _VAnd(DstSize, Temp, InputMask);
++    if (ElementSize == OpSize::i32Bit) {
++      switch (SrcMask) {
++      case 0b0111: Temp = _VInsElement(DstSize, ElementSize, 3, 0, Temp, ZeroVec); break;
++      case 0b1011: Temp = _VInsElement(DstSize, ElementSize, 2, 0, Temp, ZeroVec); break;
++      case 0b1101: Temp = _VInsElement(DstSize, ElementSize, 1, 0, Temp, ZeroVec); break;
++      case 0b1110: Temp = _VInsElement(DstSize, ElementSize, 0, 0, Temp, ZeroVec); break;
++      case 0b0011: Temp = _VInsElement(DstSize, OpSize::i64Bit, 1, 0, Temp, ZeroVec); break;
++      case 0b1100: Temp = _VInsElement(DstSize, OpSize::i64Bit, 0, 0, Temp, ZeroVec); break;
++      default: {
++        auto InputMask = LoadAndCacheIndexedNamedVectorConstant(DstSize, NamedIndexMask, SrcMask * 16);
++        Temp = _VAnd(DstSize, Temp, InputMask);
++        break;
++      }
++      }
++    } else {
++      Temp = _VInsElement(DstSize, OpSize::i64Bit, SrcMask == 0b01 ? 1 : 0, 0, Temp, ZeroVec);
++    }
+   }
+ 
+   // Now due a float reduction
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 115adb4..c3c08f8 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -490,6 +490,11 @@ struct CpuStateFrame {
+ 
+   // Pointers that the JIT needs to load to remove relocations
+   JITPointers Pointers;
++
++  // Fast-path 64-bit passthrough syscall state (null/disabled by default).
++  const int16_t* FastSyscallMap {};
++  uint64_t SUDAllowOffset {};
++  uint64_t SUDAllowLength {~0ULL};
+ };
+ static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
+ static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index ddebe69..7a62060 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -61,6 +61,14 @@ struct SignalDelegatorConfig {
+   uint64_t PostSyscallL1LookupEnd {};
+   uint64_t DispatcherF64HelpersBegin {};
+   uint64_t DispatcherF64HelpersEnd {};
++  uint64_t FastSyscallBegin {};
++  uint64_t FastSyscallEnd {};
++  uint64_t FastSyscallNZCVSpilledBegin {};
++  uint64_t FastSyscallNZCVSpilledEnd {};
++  uint64_t SlowSyscallNZCVRestoreBegin {};
++  uint64_t SlowSyscallNZCVRestoreEnd {};
++  uint64_t SlowSyscallSpillBegin {};
++  uint64_t SlowSyscallSpillEnd {};
+ 
+   // SRA information.
+   uint16_t SRAGPRCount;
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index eeb3ef6..1753d01 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -63,6 +63,19 @@ public:
+     return nullptr;
+   }
+ 
++  struct FastSyscallInfo {
++    const int16_t* SyscallMap {};
++    size_t SyscallMapSize {};
++    const void* const* PtraceStatePtr {};
++    uint16_t PtraceSyscallStopsOffset {};
++    uint16_t PtraceAttachedOffset {};
++    uint16_t PtraceFlushLenOffset {};
++  };
++
++  virtual FastSyscallInfo GetFastSyscallInfo() const {
++    return {};
++  }
++
+   virtual void SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {}
+ };
+ } // namespace FEXCore::HLE
+diff --git a/FEXCore/unittests/APITests/DiskCache.cpp b/FEXCore/unittests/APITests/DiskCache.cpp
+index f19047e..3ec8ca0 100644
+--- a/FEXCore/unittests/APITests/DiskCache.cpp
++++ b/FEXCore/unittests/APITests/DiskCache.cpp
+@@ -239,7 +239,7 @@ void ConfigureThreadHandlers() {
+ } // namespace
+ 
+ TEST_CASE("DiskCache - FormatVersion unchanged") {
+-  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (6U << 8) | 43U));
++  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (7U << 8) | 43U));
+ }
+ 
+ TEST_CASE("SyscallHandler - Default QueryExecutableRangeAndFileSection delegates cleanly") {
+diff --git a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+index b6bb81f..c4229d0 100644
+--- a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
++++ b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+@@ -191,6 +191,14 @@ static inline __uint128_t* GetArmFPRs(void* ucontext) {
+   return &HostState->FPRs[0];
+ }
+ 
++static inline void ClearArmFPCR_AFP(void* ucontext) {
++  auto MContext = GetMContext(ucontext);
++  HostFPRState* HostState = reinterpret_cast<HostFPRState*>(&MContext->__reserved[0]);
++  if (HostState->Head.Magic == FPR_MAGIC) {
++    HostState->FPCR &= ~0x7U;
++  }
++}
++
+ static inline uint64_t GetArmESR(void* ucontext) {
+   auto MContext = GetMContext(ucontext);
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h
+index a2d4a5e..1828bba 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h
+@@ -76,6 +76,10 @@ struct SharedState {
+   char ExePath[1024];                  ///< Guest path of the image the tracee is about to execve() (see RecordExecPath)
+ };
+ 
++inline constexpr uint16_t SharedStateSyscallStopsOffset = offsetof(SharedState, SyscallStops);
++inline constexpr uint16_t SharedStateAttachedOffset = offsetof(SharedState, Attached);
++inline constexpr uint16_t SharedStateFlushLenOffset = offsetof(SharedState, FlushLen);
++
+ extern SharedState* CurrentState;
+ extern std::atomic<uint8_t> AnyPendingRip;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
+index c44e4b8..748cdf3 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
+@@ -174,6 +174,9 @@ void SeccompEmulator::InheritSeccompFilters(FEX::HLE::ThreadStateObject* Parent,
+ 
+   // Copy the operating mode.
+   Child->SeccompMode = Parent->SeccompMode;
++  if (!Child->Filters.empty() || Child->SeccompMode != SECCOMP_MODE_DISABLED) {
++    std::atomic_ref<const int16_t*>(Child->Thread->CurrentFrame->FastSyscallMap).store(nullptr, std::memory_order_release);
++  }
+ }
+ 
+ void SeccompEmulator::FreeSeccompFilters(FEX::HLE::ThreadStateObject* Thread) {
+@@ -322,6 +325,9 @@ void SeccompEmulator::DeserializeFilters(FEXCore::Core::CpuStateFrame* Frame, in
+   }
+ 
+   Thread->SeccompMode = Header.SeccompMode;
++  if (!Thread->Filters.empty() || Thread->SeccompMode != SECCOMP_MODE_DISABLED) {
++    std::atomic_ref<const int16_t*>(Frame->FastSyscallMap).store(nullptr, std::memory_order_release);
++  }
+   close(FD);
+ }
+ 
+@@ -600,6 +606,7 @@ uint64_t SeccompEmulator::SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uin
+   const sock_fprog* prog = Is64BitMode() ? &prog_x64 : &prog_x32;
+   SetModeFilter(Frame, 0, prog);
+   Thread->SeccompMode = SECCOMP_MODE_STRICT;
++  std::atomic_ref<const int16_t*>(Frame->FastSyscallMap).store(nullptr, std::memory_order_release);
+ 
+   return 0;
+ }
+@@ -661,6 +668,9 @@ void SeccompEmulator::TSyncFilters(FEXCore::Core::CpuStateFrame* Frame) {
+       std::atomic_ref<uint64_t>(Filter->RefCount)++;
+     }
+     Thread->SeccompMode = ParentThread->SeccompMode;
++    if (!Thread->Filters.empty() || Thread->SeccompMode != SECCOMP_MODE_DISABLED) {
++      std::atomic_ref<const int16_t*>(Thread->Thread->CurrentFrame->FastSyscallMap).store(nullptr, std::memory_order_release);
++    }
+   }
+ }
+ 
+@@ -755,6 +765,7 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
+     // Append the filter to the thread.
+     Thread->Filters.emplace_back(&it);
+     Thread->SeccompMode = SECCOMP_MODE_FILTER;
++    std::atomic_ref<const int16_t*>(Frame->FastSyscallMap).store(nullptr, std::memory_order_release);
+     if (flags & SECCOMP_FILTER_FLAG_TSYNC) {
+       TSyncFilters(Frame);
+     }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index b733cd8..da9d076 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -118,7 +118,8 @@ void SignalDelegator::RegisterHostSignalHandler(int Signal, HostSignalDelegatorF
+   FrontendRegisterHostSignalHandler(Signal, Required);
+ }
+ 
+-void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP) {
++void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP,
++                               bool NZCVAlreadySpilled) {
+ #ifdef ARCHITECTURE_arm64
+   if (RestoreRIP) {
+     Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
+@@ -147,8 +148,13 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
+     }
+   }
+ 
+-  uint32_t EFlags =
+-    CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
++  uint64_t PState = ArchHelpers::Context::GetArmPState(ucontext);
++  if (NZCVAlreadySpilled) {
++    uint32_t SavedNZCV {};
++    memcpy(&SavedNZCV, &Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_NZCV_LOC], sizeof(SavedNZCV));
++    PState = (PState & ~0xF0000000ULL) | SavedNZCV;
++  }
++  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), PState);
+   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+ #endif
+ }
+@@ -412,6 +418,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+ 
+   const uint64_t EntryPC = ArchHelpers::Context::GetPc(ucontext);
+   const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC) || IsAddressInLiveDispatcherLoop(EntryPC);
++  const bool FromSyscallTrampoline = IsAddressInSyscallTrampoline(EntryPC);
+   const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(EntryPC);
+   const bool FromSingleStepDispatch =
+     IsAddressInCompileSingleStepExit(EntryPC) || (FromDispatchEntry && ArchHelpers::Context::GetArmReg(ucontext, 1) != 0);
+@@ -420,6 +427,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
+     // and synchronous faults/traps here have live SRA registers and State.rip already holds the target guest RIP.
+     SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
++  } else if (FromSyscallTrampoline) {
++    // Interrupted inside the Dispatcher syscall trampoline before all SRA registers were spilled (or inside
++    // fast-path svc #0 with InSyscallInfo == 0x0130). Spill remaining live SRA registers and preserve State.rip.
++    SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF, /*RestoreRIP=*/false,
++             IsAddressInFastSyscallNZCVSpilled(EntryPC));
++#ifdef ARCHITECTURE_arm64
++    Thread->CurrentFrame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
++#endif
+   }
+ 
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+@@ -691,6 +706,7 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
+     const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+     const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, OldPC);
+     const bool InLiveDispatch = IsAddressInFastLookupExit(OldPC) || IsAddressInLiveDispatcherLoop(OldPC);
++    const bool InSyscallTrampoline = IsAddressInSyscallTrampoline(OldPC);
+     const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(OldPC);
+     const bool FromSingleStepDispatch =
+       IsAddressInCompileSingleStepExit(OldPC) || (FromDispatchEntry && ArchHelpers::Context::GetArmReg(ucontext, 1) != 0);
+@@ -698,10 +714,11 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
+     const bool NeedSpillSRA = InJIT || InLiveDispatch || InF64Helper;
+ 
+     if (SignalReason == SignalEvent::Pause) {
+-      if (InLiveDispatch) {
++      if (InLiveDispatch || InSyscallTrampoline) {
+         // Spill live SRA into Frame->State before StoreThreadState captures GuestState, preserving
+-        // Frame->State.rip (Dispatcher already holds the target guest RIP).
+-        SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
++        // Frame->State.rip and any registers already spilled per InSyscallInfo (e.g. 0x0130).
++        SpillSRA(Thread, ucontext, InSyscallTrampoline ? (Frame->InSyscallInfo & 0xFFFF) : 0, /*RestoreRIP=*/false,
++                 IsAddressInFastSyscallNZCVSpilled(OldPC));
+ #ifdef ARCHITECTURE_arm64
+         Frame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
+ #endif
+@@ -710,9 +727,18 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
+       if (InLiveDispatch) {
+         ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT;
+       }
++      if (InSyscallTrampoline && Frame->InSyscallInfo != 0) {
++        ContextBackup->InSyscallInfo = Frame->InSyscallInfo;
++      }
+       if (FromSingleStepDispatch) {
+         ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_SINGLE_INST;
+       }
++#ifdef ARCHITECTURE_arm64
++      if (!NeedSpillSRA && InSyscallTrampoline) {
++        // Skipping ThreadPauseHandlerAddressSpillSRA skips SpillStaticRegs; clear AFP bits after StoreThreadState.
++        ArchHelpers::Context::ClearArmFPCR_AFP(ucontext);
++      }
++#endif
+       ArchHelpers::Context::SetPc(ucontext,
+                                   NeedSpillSRA ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);
+       ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+@@ -720,7 +746,19 @@ bool SignalDelegator::HandleSignalPauseEvent(FEXCore::Core::InternalThreadState*
+       return true;
+     }
+ 
+-    // SignalEvent::Stop: abandon execution safely to the dispatcher stop handler.
++    // SignalEvent::Stop: spill remaining live SRA (if in trampoline) and clear AFP before jumping to stop handler.
++    if (InLiveDispatch || InSyscallTrampoline) {
++      SpillSRA(Thread, ucontext, InSyscallTrampoline ? (Frame->InSyscallInfo & 0xFFFF) : 0, /*RestoreRIP=*/false,
++               IsAddressInFastSyscallNZCVSpilled(OldPC));
++#ifdef ARCHITECTURE_arm64
++      Frame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
++#endif
++    }
++#ifdef ARCHITECTURE_arm64
++    if (!NeedSpillSRA && InSyscallTrampoline) {
++      ArchHelpers::Context::ClearArmFPCR_AFP(ucontext);
++    }
++#endif
+     ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
+     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
+     ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 75a0b48..93d8ce9 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -160,7 +160,8 @@ public:
+ 
+   void SaveTelemetry();
+ 
+-  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP = true);
++  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP = true,
++                bool NZCVAlreadySpilled = false);
+ 
+ private:
+   enum DefaultBehaviourType {
+@@ -281,6 +282,21 @@ private:
+            Address < Config.DispatcherF64HelpersEnd;
+   }
+ 
++  bool IsAddressInFastSyscall(uint64_t Address) const {
++    return Config.FastSyscallEnd && Address >= Config.FastSyscallBegin && Address < Config.FastSyscallEnd;
++  }
++
++  bool IsAddressInFastSyscallNZCVSpilled(uint64_t Address) const {
++    return (Config.FastSyscallNZCVSpilledEnd && Address >= Config.FastSyscallNZCVSpilledBegin && Address < Config.FastSyscallNZCVSpilledEnd) ||
++           (Config.SlowSyscallNZCVRestoreEnd && Address >= Config.SlowSyscallNZCVRestoreBegin && Address < Config.SlowSyscallNZCVRestoreEnd);
++  }
++
++  bool IsAddressInSyscallTrampoline(uint64_t Address) const {
++    const uint64_t SlowBegin = Config.SlowSyscallNZCVRestoreBegin ? Config.SlowSyscallNZCVRestoreBegin : Config.SlowSyscallSpillBegin;
++    return IsAddressInFastSyscall(Address) ||
++           (Config.SlowSyscallSpillEnd && Address >= SlowBegin && Address < Config.SlowSyscallSpillEnd);
++  }
++
+   /*
+    * Signal frames on 32-bit architecture needs to match exactly how the kernel generates the frame.
+    * This is because large parts of the signal frame definition is part of the UAPI.
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index 7caa1f6..989a601 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -1044,6 +1044,8 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
+ 
+     // Syscall User Dispatch is not inherited by a forked child.
+     FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(LiveThread)->SyscallUserDispatch = {};
++    LiveThread->CurrentFrame->SUDAllowOffset = 0;
++    LiveThread->CurrentFrame->SUDAllowLength = ~0ULL;
+ 
+     VMATracking.Mutex.StealAndDropActiveLocks();
+     CodeCachePatchingMutex.StealAndDropActiveLocks();
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+index 1ff5d36..eaecd0a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -508,6 +508,8 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
+                                 return -EINVAL;
+                               }
+                               SUD = {};
++                              Frame->SUDAllowOffset = 0;
++                              Frame->SUDAllowLength = ~0ULL;
+                               return 0;
+                             case PR_SYS_DISPATCH_ON:
+                               if (arg3 && arg3 + arg4 <= arg3) {
+@@ -520,6 +522,8 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
+                               SUD.Length = arg4;
+                               SUD.Selector = arg5;
+                               SUD.Enabled = true;
++                              Frame->SUDAllowOffset = arg3;
++                              Frame->SUDAllowLength = arg4;
+                               return 0;
+                             default: return -EINVAL;
+                             }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.cpp
+index 5b69a5d..1990653 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.cpp
+@@ -5,6 +5,7 @@ tags: LinuxSyscalls|syscalls-x86-64
+ $end_info$
+ */
+ 
++#include "LinuxSyscalls/PtraceEmu.h"
+ #include "LinuxSyscalls/Syscalls.h"
+ #include "LinuxSyscalls/x64/Syscalls.h"
+ #include "LinuxSyscalls/x64/SyscallsEnum.h"
+@@ -15,7 +16,46 @@ namespace FEX::HLE::x64 {
+ 
+ x64SyscallHandler::x64SyscallHandler(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator* _SignalDelegation, FEX::HLE::ThunkHandler* ThunkHandler)
+   : SyscallHandler {ctx, _SignalDelegation, ThunkHandler} {
++  FastSyscallMap.fill(-1);
+   RegisterSyscallHandlers();
++
++#if defined(ARCHITECTURE_arm64) && !defined(DEBUG_STRACE)
++  // Verified pure 1:1 passthrough syscalls with no FEX-side state, FD, VMA, or SMC write hooks.
++  FastSyscallMap[SYSCALL_x64_lseek] = SYSCALL_DEF(lseek);
++  FastSyscallMap[SYSCALL_x64_ioctl] = SYSCALL_DEF(ioctl);
++  FastSyscallMap[SYSCALL_x64_writev] = SYSCALL_DEF(writev);
++  FastSyscallMap[SYSCALL_x64_sched_yield] = SYSCALL_DEF(sched_yield);
++  FastSyscallMap[SYSCALL_x64_nanosleep] = SYSCALL_DEF(nanosleep);
++  FastSyscallMap[SYSCALL_x64_getpid] = SYSCALL_DEF(getpid);
++  FastSyscallMap[SYSCALL_x64_sendto] = SYSCALL_DEF(sendto);
++  FastSyscallMap[SYSCALL_x64_sendmsg] = SYSCALL_DEF(sendmsg);
++  FastSyscallMap[SYSCALL_x64_setsockopt] = SYSCALL_DEF(setsockopt);
++  FastSyscallMap[SYSCALL_x64_fsync] = SYSCALL_DEF(fsync);
++  FastSyscallMap[SYSCALL_x64_fdatasync] = SYSCALL_DEF(fdatasync);
++  FastSyscallMap[SYSCALL_x64_gettid] = SYSCALL_DEF(gettid);
++  FastSyscallMap[SYSCALL_x64_futex] = SYSCALL_DEF(futex);
++  FastSyscallMap[SYSCALL_x64_clock_nanosleep] = SYSCALL_DEF(clock_nanosleep);
++  FastSyscallMap[SYSCALL_x64_ppoll] = SYSCALL_DEF(ppoll);
++  FastSyscallMap[SYSCALL_x64_eventfd2] = SYSCALL_DEF(eventfd2);
++  if (IsHostKernelVersionAtLeast(5, 16, 0)) {
++    FastSyscallMap[SYSCALL_x64_futex_waitv] = SYSCALL_DEF(futex_waitv);
++  }
++#endif
++}
++
++FEXCore::HLE::SyscallHandler::FastSyscallInfo x64SyscallHandler::GetFastSyscallInfo() const {
++#if defined(ARCHITECTURE_arm64) && !defined(DEBUG_STRACE)
++  return {
++    .SyscallMap = FastSyscallMap.data(),
++    .SyscallMapSize = FastSyscallMap.size(),
++    .PtraceStatePtr = reinterpret_cast<const void* const*>(&FEX::HLE::PtraceEmu::CurrentState),
++    .PtraceSyscallStopsOffset = FEX::HLE::PtraceEmu::SharedStateSyscallStopsOffset,
++    .PtraceAttachedOffset = FEX::HLE::PtraceEmu::SharedStateAttachedOffset,
++    .PtraceFlushLenOffset = FEX::HLE::PtraceEmu::SharedStateFlushLenOffset,
++  };
++#else
++  return {};
++#endif
+ }
+ 
+ void x64SyscallHandler::RegisterSyscallHandlers() {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.h
+index e2525ec..16171df 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/Syscalls.h
+@@ -15,8 +15,10 @@ $end_info$
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/string.h>
+ 
++#include <array>
+ #include <atomic>
+ #include <condition_variable>
++#include <cstdint>
+ #include <memory>
+ #include <mutex>
+ 
+@@ -59,8 +61,11 @@ public:
+ #endif
+   }
+ 
++  FastSyscallInfo GetFastSyscallInfo() const override;
++
+ private:
+   void RegisterSyscallHandlers();
++  std::array<int16_t, SYSCALL_x64_MAX> FastSyscallMap {};
+ };
+ 
+ fextl::unique_ptr<FEX::HLE::SyscallHandler>
+diff --git a/unittests/InstructionCountCI/AFP/H0F3A.json b/unittests/InstructionCountCI/AFP/H0F3A.json
+index 3588f6e..9b5a6da 100644
+--- a/unittests/InstructionCountCI/AFP/H0F3A.json
++++ b/unittests/InstructionCountCI/AFP/H0F3A.json
+@@ -8,7 +8,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "roundss xmm0, xmm1, 00000000b": {
+diff --git a/unittests/InstructionCountCI/AFP/SVE256/Secondary.json b/unittests/InstructionCountCI/AFP/SVE256/Secondary.json
+index 2d8f4fd..b863a26 100644
+--- a/unittests/InstructionCountCI/AFP/SVE256/Secondary.json
++++ b/unittests/InstructionCountCI/AFP/SVE256/Secondary.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvtpi2ps xmm0, [rax]": {
+diff --git a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json
+index 915728b..6772d05 100644
+--- a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json
++++ b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json
+@@ -9,7 +9,7 @@
+     "DisabledHostFeatures": [
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvtsi2ss xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json
+index b2a39be..c66abe3 100644
+--- a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json
++++ b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvtsi2sd xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/Secondary.json b/unittests/InstructionCountCI/AFP/Secondary.json
+index 86f2638..c8f9167 100644
+--- a/unittests/InstructionCountCI/AFP/Secondary.json
++++ b/unittests/InstructionCountCI/AFP/Secondary.json
+@@ -8,7 +8,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvtpi2ps xmm0, [rax]": {
+diff --git a/unittests/InstructionCountCI/AFP/Secondary_REP.json b/unittests/InstructionCountCI/AFP/Secondary_REP.json
+index c904bb7..4990de2 100644
+--- a/unittests/InstructionCountCI/AFP/Secondary_REP.json
++++ b/unittests/InstructionCountCI/AFP/Secondary_REP.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvtsi2ss xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/Secondary_REPNE.json b/unittests/InstructionCountCI/AFP/Secondary_REPNE.json
+index 7de5c92..080854f 100644
+--- a/unittests/InstructionCountCI/AFP/Secondary_REPNE.json
++++ b/unittests/InstructionCountCI/AFP/Secondary_REPNE.json
+@@ -8,7 +8,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvtsi2sd xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/VEX_map1.json b/unittests/InstructionCountCI/AFP/VEX_map1.json
+index 64dc05e..06b71a1 100644
+--- a/unittests/InstructionCountCI/AFP/VEX_map1.json
++++ b/unittests/InstructionCountCI/AFP/VEX_map1.json
+@@ -9,7 +9,7 @@
+     "DisabledHostFeatures": [
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vsqrtss xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AFP/VEX_map3.json b/unittests/InstructionCountCI/AFP/VEX_map3.json
+index 5d5e00b..7067ee5 100644
+--- a/unittests/InstructionCountCI/AFP/VEX_map3.json
++++ b/unittests/InstructionCountCI/AFP/VEX_map3.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vroundss xmm0, xmm1, 00000000b": {
+diff --git a/unittests/InstructionCountCI/AVX128/FMA4.json b/unittests/InstructionCountCI/AVX128/FMA4.json
+index 29d118b..761b450 100644
+--- a/unittests/InstructionCountCI/AVX128/FMA4.json
++++ b/unittests/InstructionCountCI/AVX128/FMA4.json
+@@ -7,7 +7,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vfmaddsubps xmm0, xmm1, xmm2, xmm3": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1.json b/unittests/InstructionCountCI/AVX128/VEX_map1.json
+index a9a157a..558ef43 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vmovups xmm0, xmm0": {
+@@ -1116,9 +1116,9 @@
+         "Map 1 0b01 0x70 128-bit"
+       ],
+       "ExpectedArm64ASM": [
+-        "ldr x0, [x28, #2552]",
+-        "ldr q2, [x0, #16]",
+-        "tbl v16.16b, {v17.16b}, v2.16b",
++        "dup v2.4s, v17.s[0]",
++        "mov v16.16b, v2.16b",
++        "mov v16.s[0], v17.s[1]",
+         "stp xzr, xzr, [x28, #192]"
+       ]
+     },
+@@ -1128,9 +1128,9 @@
+         "Map 1 0b01 0x70 128-bit"
+       ],
+       "ExpectedArm64ASM": [
+-        "ldr x0, [x28, #2552]",
+-        "ldr q2, [x0, #32]",
+-        "tbl v16.16b, {v17.16b}, v2.16b",
++        "dup v2.4s, v17.s[0]",
++        "mov v16.16b, v2.16b",
++        "mov v16.s[0], v17.s[2]",
+         "stp xzr, xzr, [x28, #192]"
+       ]
+     },
+@@ -1140,9 +1140,9 @@
+         "Map 1 0b01 0x70 128-bit"
+       ],
+       "ExpectedArm64ASM": [
+-        "ldr x0, [x28, #2552]",
+-        "ldr q2, [x0, #48]",
+-        "tbl v16.16b, {v17.16b}, v2.16b",
++        "dup v2.4s, v17.s[0]",
++        "mov v16.16b, v2.16b",
++        "mov v16.s[0], v17.s[3]",
+         "stp xzr, xzr, [x28, #192]"
+       ]
+     },
+@@ -1159,45 +1159,48 @@
+       ]
+     },
+     "vpshufd ymm0, ymm1, 01b": {
+-      "ExpectedInstructionCount": 6,
++      "ExpectedInstructionCount": 7,
+       "Comment": [
+         "Map 1 0b01 0x70 256-bit"
+       ],
+       "ExpectedArm64ASM": [
+         "ldr q2, [x28, #208]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #16]",
+-        "tbl v16.16b, {v17.16b}, v3.16b",
+-        "tbl v2.16b, {v2.16b}, v3.16b",
+-        "str q2, [x28, #192]"
++        "dup v3.4s, v17.s[0]",
++        "mov v16.16b, v3.16b",
++        "mov v16.s[0], v17.s[1]",
++        "dup v3.4s, v2.s[0]",
++        "mov v3.s[0], v2.s[1]",
++        "str q3, [x28, #192]"
+       ]
+     },
+     "vpshufd ymm0, ymm1, 10b": {
+-      "ExpectedInstructionCount": 6,
++      "ExpectedInstructionCount": 7,
+       "Comment": [
+         "Map 1 0b01 0x70 256-bit"
+       ],
+       "ExpectedArm64ASM": [
+         "ldr q2, [x28, #208]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #32]",
+-        "tbl v16.16b, {v17.16b}, v3.16b",
+-        "tbl v2.16b, {v2.16b}, v3.16b",
+-        "str q2, [x28, #192]"
++        "dup v3.4s, v17.s[0]",
++        "mov v16.16b, v3.16b",
++        "mov v16.s[0], v17.s[2]",
++        "dup v3.4s, v2.s[0]",
++        "mov v3.s[0], v2.s[2]",
++        "str q3, [x28, #192]"
+       ]
+     },
+     "vpshufd ymm0, ymm1, 11b": {
+-      "ExpectedInstructionCount": 6,
++      "ExpectedInstructionCount": 7,
+       "Comment": [
+         "Map 1 0b01 0x70 256-bit"
+       ],
+       "ExpectedArm64ASM": [
+         "ldr q2, [x28, #208]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #48]",
+-        "tbl v16.16b, {v17.16b}, v3.16b",
+-        "tbl v2.16b, {v2.16b}, v3.16b",
+-        "str q2, [x28, #192]"
++        "dup v3.4s, v17.s[0]",
++        "mov v16.16b, v3.16b",
++        "mov v16.s[0], v17.s[3]",
++        "dup v3.4s, v2.s[0]",
++        "mov v3.s[0], v2.s[3]",
++        "str q3, [x28, #192]"
+       ]
+     },
+     "vpshufhw xmm0, xmm1, 00b": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json b/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json
+index 20f1fec..c932623 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vaddsubpd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json b/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json
+index 18df1b9..196e4a9 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vmovntps [rax], xmm0": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json b/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json
+index fc8a5f9..59951f8 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json
+@@ -10,7 +10,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vucomiss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2.json b/unittests/InstructionCountCI/AVX128/VEX_map2.json
+index 9e711da..00b13a9 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2.json
+@@ -13,7 +13,7 @@
+       "I8MM",
+       "DOTPROD"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpshufb xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json b/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json
+index 3382b0c..3e8c0b6 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vfmadd132ss xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json b/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json
+index fef2096..f20d51f 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json
+@@ -12,7 +12,7 @@
+       "SVE256",
+       "I8MM"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json b/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json
+index 0081989..d2c602b 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json
+@@ -11,7 +11,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json b/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json
+index fb5abd6..5fac5ed 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vmovntdqa xmm0, [rax]": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json b/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json
+index cf63e95..3e4de56 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "SVEBITPERM"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vtestps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map3.json b/unittests/InstructionCountCI/AVX128/VEX_map3.json
+index 1dfd12b..2bf1c47 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map3.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map3.json
+@@ -7,7 +7,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpermq ymm0, ymm1, 1": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json b/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json
+index dccdf67..27ea816 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json
+@@ -8,7 +8,7 @@
+       "AFP",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vblendvps xmm0, xmm1, xmm2, xmm3": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map_group.json b/unittests/InstructionCountCI/AVX128/VEX_map_group.json
+index 76153db..88f4263 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map_group.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map_group.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpsrlw xmm0, xmm1, 0": {
+diff --git a/unittests/InstructionCountCI/Atomics.json b/unittests/InstructionCountCI/Atomics.json
+index 122ae43..e664c44 100644
+--- a/unittests/InstructionCountCI/Atomics.json
++++ b/unittests/InstructionCountCI/Atomics.json
+@@ -9,7 +9,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "lock add byte [rax], cl": {
+diff --git a/unittests/InstructionCountCI/Crypto/H0F38.json b/unittests/InstructionCountCI/Crypto/H0F38.json
+index 5ff2e39..c1b0eb1 100644
+--- a/unittests/InstructionCountCI/Crypto/H0F38.json
++++ b/unittests/InstructionCountCI/Crypto/H0F38.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "sha1nexte xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json b/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json
+index f5c97e5..e70c9b5 100644
+--- a/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json
++++ b/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "sha1nexte xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Crypto/H0F3A.json b/unittests/InstructionCountCI/Crypto/H0F3A.json
+index 6e66f99..8c473e5 100644
+--- a/unittests/InstructionCountCI/Crypto/H0F3A.json
++++ b/unittests/InstructionCountCI/Crypto/H0F3A.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "pclmulqdq xmm0, xmm1, 00000b": {
+diff --git a/unittests/InstructionCountCI/DDD.json b/unittests/InstructionCountCI/DDD.json
+index baa437a..bb30fd1 100644
+--- a/unittests/InstructionCountCI/DDD.json
++++ b/unittests/InstructionCountCI/DDD.json
+@@ -10,7 +10,7 @@
+       "AFP",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "These 3DNow! instructions are optimal assuming that FEX doesn't SRA MMX registers",
+diff --git a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json
+index 32ef2c2..d5fc656 100644
+--- a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json
++++ b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json
+@@ -8,7 +8,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "Instructions that explicitly push against the limits of ARM's loadstore instructions"
+diff --git a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json
+index 600e5ab..0016d55 100644
+--- a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json
++++ b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json
+@@ -8,7 +8,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "Instructions that explicitly push against the limits of ARM's loadstore instructions"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst.json b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+index 1d6a91b..27a1f7e 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+@@ -13,7 +13,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json
+index dc123e1..34e7920 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json
+@@ -11,7 +11,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json
+index 1f72a3b..0c9373a 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json
+index 500d6d4..30ba235 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json
+@@ -14,7 +14,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json
+index 858176c..5af576d 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json
+@@ -14,7 +14,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/Peephole.json b/unittests/InstructionCountCI/FEXOpt/Peephole.json
+index 5d60605..3870c26 100644
+--- a/unittests/InstructionCountCI/FEXOpt/Peephole.json
++++ b/unittests/InstructionCountCI/FEXOpt/Peephole.json
+@@ -13,7 +13,7 @@
+       "I8MM",
+       "DOTPROD"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "This file tracks the translations for the 'peephole' optimizations in FEX.",
+diff --git a/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json b/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json
+index a0b51cf..9364ade 100644
+--- a/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json
++++ b/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "This file tracks the translations for the 'peephole' optimizations in FEX.",
+diff --git a/unittests/InstructionCountCI/FEXOpt/libnss.json b/unittests/InstructionCountCI/FEXOpt/libnss.json
+index 499899e..2a6cc0e 100644
+--- a/unittests/InstructionCountCI/FEXOpt/libnss.json
++++ b/unittests/InstructionCountCI/FEXOpt/libnss.json
+@@ -12,7 +12,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [],
+   "Instructions": {
+diff --git a/unittests/InstructionCountCI/FlagM/Atomics.json b/unittests/InstructionCountCI/FlagM/Atomics.json
+index 99df24e..389de44 100644
+--- a/unittests/InstructionCountCI/FlagM/Atomics.json
++++ b/unittests/InstructionCountCI/FlagM/Atomics.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "lock add byte [rax], cl": {
+diff --git a/unittests/InstructionCountCI/FlagM/FlagOpts.json b/unittests/InstructionCountCI/FlagM/FlagOpts.json
+index bb23392..37928ed 100644
+--- a/unittests/InstructionCountCI/FlagM/FlagOpts.json
++++ b/unittests/InstructionCountCI/FlagM/FlagOpts.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Chained add": {
+diff --git a/unittests/InstructionCountCI/FlagM/H0F38.json b/unittests/InstructionCountCI/FlagM/H0F38.json
+index dbca8a7..5bf9a26 100644
+--- a/unittests/InstructionCountCI/FlagM/H0F38.json
++++ b/unittests/InstructionCountCI/FlagM/H0F38.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "ptest xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks.json b/unittests/InstructionCountCI/FlagM/HotBlocks.json
+index a984710..f339e7e 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "The Witcher 3": {
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json b/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json
+index bd8ffe9..32ada15 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Sonic Mania movie player": {
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json b/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json
+index c4aa1ee..376c19d 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json
+@@ -10,7 +10,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "FMOD scalar loop": {
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json b/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json
+index d6b63b4..9706848 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "The Sims 1 hot block": {
+diff --git a/unittests/InstructionCountCI/FlagM/Primary.json b/unittests/InstructionCountCI/FlagM/Primary.json
+index 0b16a3c..bdaf15a 100644
+--- a/unittests/InstructionCountCI/FlagM/Primary.json
++++ b/unittests/InstructionCountCI/FlagM/Primary.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "add bl, cl": {
+diff --git a/unittests/InstructionCountCI/FlagM/PrimaryGroup.json b/unittests/InstructionCountCI/FlagM/PrimaryGroup.json
+index 3fb10aa..ae7f11c 100644
+--- a/unittests/InstructionCountCI/FlagM/PrimaryGroup.json
++++ b/unittests/InstructionCountCI/FlagM/PrimaryGroup.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "add al, 1": {
+diff --git a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+index 6800d7b..44a2378 100644
+--- a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "push es": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary.json b/unittests/InstructionCountCI/FlagM/Secondary.json
+index ac99489..68f915f 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary.json
+@@ -11,7 +11,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "ucomiss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/SecondaryGroup.json b/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
+index 7ca2cc3..c7a984c 100644
+--- a/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
++++ b/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "sgdt [rax]": {
+diff --git a/unittests/InstructionCountCI/FlagM/SecondaryModRM.json b/unittests/InstructionCountCI/FlagM/SecondaryModRM.json
+index 4759507..b10adbe 100644
+--- a/unittests/InstructionCountCI/FlagM/SecondaryModRM.json
++++ b/unittests/InstructionCountCI/FlagM/SecondaryModRM.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "xgetbv": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json b/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json
+index e0e3f50..db73663 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json
+@@ -11,7 +11,7 @@
+       "AFP",
+       "FCMA"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "ucomisd xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary_REP.json b/unittests/InstructionCountCI/FlagM/Secondary_REP.json
+index bb05ee5..9fc2d1b 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary_REP.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary_REP.json
+@@ -12,7 +12,7 @@
+       "AFP",
+       "CSSC"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "popcnt ax, bx": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json b/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json
+index 62ffd24..2642f26 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json
+@@ -12,7 +12,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "popcnt ax, bx": {
+diff --git a/unittests/InstructionCountCI/FlagM/VEX_map1.json b/unittests/InstructionCountCI/FlagM/VEX_map1.json
+index 5b182fd..af2607f 100644
+--- a/unittests/InstructionCountCI/FlagM/VEX_map1.json
++++ b/unittests/InstructionCountCI/FlagM/VEX_map1.json
+@@ -12,7 +12,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vucomiss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/VEX_map2.json b/unittests/InstructionCountCI/FlagM/VEX_map2.json
+index c95170b..335d55d 100644
+--- a/unittests/InstructionCountCI/FlagM/VEX_map2.json
++++ b/unittests/InstructionCountCI/FlagM/VEX_map2.json
+@@ -10,7 +10,7 @@
+       "AFP",
+       "SVEBITPERM"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vtestps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/VEX_map_group.json b/unittests/InstructionCountCI/FlagM/VEX_map_group.json
+index da125c9..e7e8f2a 100644
+--- a/unittests/InstructionCountCI/FlagM/VEX_map_group.json
++++ b/unittests/InstructionCountCI/FlagM/VEX_map_group.json
+@@ -9,7 +9,7 @@
+     "DisabledHostFeatures": [
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "blsr eax, ebx": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json b/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
+index 14b07a6..d74d590 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
++++ b/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87-HalfLife.json b/unittests/InstructionCountCI/FlagM/x87-HalfLife.json
+index 8b79acf..e30c622 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-HalfLife.json
++++ b/unittests/InstructionCountCI/FlagM/x87-HalfLife.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87-Oblivion.json b/unittests/InstructionCountCI/FlagM/x87-Oblivion.json
+index f4fa291..bbf48ef 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-Oblivion.json
++++ b/unittests/InstructionCountCI/FlagM/x87-Oblivion.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json b/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json
+index ac0bf2e..3a75307 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json
++++ b/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87.json b/unittests/InstructionCountCI/FlagM/x87.json
+index 2a22406..5665e06 100644
+--- a/unittests/InstructionCountCI/FlagM/x87.json
++++ b/unittests/InstructionCountCI/FlagM/x87.json
+@@ -11,7 +11,7 @@
+       "CSSC",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json b/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
+index dc26789..28968d0 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json b/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json
+index 0d004b4..d302f4a 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json b/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json
+index 03b633e..d35c909 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json b/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json
+index 3cc54ca..c5f2d7e 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Block1": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64.json b/unittests/InstructionCountCI/FlagM/x87_f64.json
+index c499ca8..c7a5d56 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/H0F38.json b/unittests/InstructionCountCI/H0F38.json
+index 8bb39c3..7f96272 100644
+--- a/unittests/InstructionCountCI/H0F38.json
++++ b/unittests/InstructionCountCI/H0F38.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "CRYPTO"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "pshufb mm0, mm1": {
+diff --git a/unittests/InstructionCountCI/H0F3A.json b/unittests/InstructionCountCI/H0F3A.json
+index ec60784..ee617fc 100644
+--- a/unittests/InstructionCountCI/H0F3A.json
++++ b/unittests/InstructionCountCI/H0F3A.json
+@@ -8,7 +8,7 @@
+       "AFP",
+       "CRYPTO"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "SSE4.2 string instructions are skipped here.",
+diff --git a/unittests/InstructionCountCI/H0F3A_SVE128.json b/unittests/InstructionCountCI/H0F3A_SVE128.json
+index e8a7046..cabb602 100644
+--- a/unittests/InstructionCountCI/H0F3A_SVE128.json
++++ b/unittests/InstructionCountCI/H0F3A_SVE128.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "dpps xmm0, xmm1, 00000000b": {
+diff --git a/unittests/InstructionCountCI/MOPS/Primary.json b/unittests/InstructionCountCI/MOPS/Primary.json
+index da0eb4a..9a4178f 100644
+--- a/unittests/InstructionCountCI/MOPS/Primary.json
++++ b/unittests/InstructionCountCI/MOPS/Primary.json
+@@ -11,7 +11,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "rep movsb": {
+diff --git a/unittests/InstructionCountCI/Primary.json b/unittests/InstructionCountCI/Primary.json
+index 76d97f3..7ad448c 100644
+--- a/unittests/InstructionCountCI/Primary.json
++++ b/unittests/InstructionCountCI/Primary.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "MOPS"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "add bl, cl": {
+diff --git a/unittests/InstructionCountCI/PrimaryGroup.json b/unittests/InstructionCountCI/PrimaryGroup.json
+index a25fc0c..2e4cee8 100644
+--- a/unittests/InstructionCountCI/PrimaryGroup.json
++++ b/unittests/InstructionCountCI/PrimaryGroup.json
+@@ -9,7 +9,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "Instructions in this table that are marked optimal don't have their flag calculation part of this assumption",
+diff --git a/unittests/InstructionCountCI/Primary_32Bit.json b/unittests/InstructionCountCI/Primary_32Bit.json
+index d7f332a..7b57190 100644
+--- a/unittests/InstructionCountCI/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/Primary_32Bit.json
+@@ -9,7 +9,7 @@
+       "FlagM",
+       "FlagM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "push es": {
+diff --git a/unittests/InstructionCountCI/RPRES/DDD.json b/unittests/InstructionCountCI/RPRES/DDD.json
+index 310ed56..bf568c8 100644
+--- a/unittests/InstructionCountCI/RPRES/DDD.json
++++ b/unittests/InstructionCountCI/RPRES/DDD.json
+@@ -9,7 +9,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "pfrcpv mm0, mm1": {
+diff --git a/unittests/InstructionCountCI/RPRES/Secondary.json b/unittests/InstructionCountCI/RPRES/Secondary.json
+index 905a0b9..bf07913 100644
+--- a/unittests/InstructionCountCI/RPRES/Secondary.json
++++ b/unittests/InstructionCountCI/RPRES/Secondary.json
+@@ -9,7 +9,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "rsqrtps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json b/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json
+index c164212..e9d00e4 100644
+--- a/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json
++++ b/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json
+@@ -9,7 +9,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "rsqrtss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json b/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json
+index 190d422..4da4df3 100644
+--- a/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json
++++ b/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json
+@@ -8,7 +8,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vrsqrtps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Repeat.json b/unittests/InstructionCountCI/Repeat.json
+index 9f26000..816e6f8 100644
+--- a/unittests/InstructionCountCI/Repeat.json
++++ b/unittests/InstructionCountCI/Repeat.json
+@@ -6,7 +6,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {}
+ }
+diff --git a/unittests/InstructionCountCI/SSE42_Strings.json b/unittests/InstructionCountCI/SSE42_Strings.json
+index 9b98029..2e418c1 100644
+--- a/unittests/InstructionCountCI/SSE42_Strings.json
++++ b/unittests/InstructionCountCI/SSE42_Strings.json
+@@ -33,7 +33,7 @@
+       "      - 1b: ECX = MSB",
+       "[7]   - Reserved"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "pcmpestrm xmm0, xmm1, 0_0_00_00_00b": {
+diff --git a/unittests/InstructionCountCI/Secondary.json b/unittests/InstructionCountCI/Secondary.json
+index 3373782..8f587c0 100644
+--- a/unittests/InstructionCountCI/Secondary.json
++++ b/unittests/InstructionCountCI/Secondary.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Comment": [
+     "MMX instructions are defined as optimal without SRA being used for these instructions.",
+diff --git a/unittests/InstructionCountCI/SecondaryGroup.json b/unittests/InstructionCountCI/SecondaryGroup.json
+index 8b0db99..f92f9f3 100644
+--- a/unittests/InstructionCountCI/SecondaryGroup.json
++++ b/unittests/InstructionCountCI/SecondaryGroup.json
+@@ -12,7 +12,7 @@
+       "FLAGM2",
+       "TPIDRRO"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "sgdt [rax]": {
+diff --git a/unittests/InstructionCountCI/SecondaryModRM.json b/unittests/InstructionCountCI/SecondaryModRM.json
+index 02e430a..4e1ea6d 100644
+--- a/unittests/InstructionCountCI/SecondaryModRM.json
++++ b/unittests/InstructionCountCI/SecondaryModRM.json
+@@ -11,7 +11,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "xgetbv": {
+diff --git a/unittests/InstructionCountCI/Secondary_32Bit.json b/unittests/InstructionCountCI/Secondary_32Bit.json
+index be35044..f18a18b 100644
+--- a/unittests/InstructionCountCI/Secondary_32Bit.json
++++ b/unittests/InstructionCountCI/Secondary_32Bit.json
+@@ -7,7 +7,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "push fs": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize.json b/unittests/InstructionCountCI/Secondary_OpSize.json
+index 90f11c2..dfd2365 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "movupd xmm0, xmm0": {
+@@ -526,9 +526,9 @@
+         "0x66 0x0f 0x70"
+       ],
+       "ExpectedArm64ASM": [
+-        "ldr x0, [x28, #2552]",
+-        "ldr q2, [x0, #16]",
+-        "tbl v16.16b, {v17.16b}, v2.16b"
++        "dup v2.4s, v17.s[0]",
++        "mov v16.16b, v2.16b",
++        "mov v16.s[0], v17.s[1]"
+       ]
+     },
+     "pshufd xmm0, [rax], 1": {
+@@ -540,9 +540,9 @@
+       ],
+       "ExpectedArm64ASM": [
+         "ldr q2, [x4]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #16]",
+-        "tbl v16.16b, {v2.16b}, v3.16b"
++        "dup v3.4s, v2.s[0]",
++        "mov v16.16b, v3.16b",
++        "mov v16.s[0], v2.s[1]"
+       ]
+     },
+     "pshufd xmm0, xmm1, 0xff": {
+@@ -678,9 +678,9 @@
+       ],
+       "ExpectedArm64ASM": [
+         "ldr q2, [x4]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #2480]",
+-        "tbl v16.16b, {v2.16b}, v3.16b"
++        "ext v3.16b, v2.16b, v2.16b, #12",
++        "mov v16.16b, v3.16b",
++        "mov v16.s[1], v2.s[2]"
+       ]
+     },
+     "pshufd xmm0, [rax], 01_10_01_10b": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json b/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json
+index c4a4168..5a4bfd1 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "addsubpd xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json b/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json
+index a42034a..577f142 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "psrlw xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json b/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json
+index 2c10538..8b9312b 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "pmulhuw xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REP.json b/unittests/InstructionCountCI/Secondary_REP.json
+index 77a3ddf..a2f5500 100644
+--- a/unittests/InstructionCountCI/Secondary_REP.json
++++ b/unittests/InstructionCountCI/Secondary_REP.json
+@@ -12,7 +12,7 @@
+       "FRINTTS",
+       "CSSC"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "movss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REPNE.json b/unittests/InstructionCountCI/Secondary_REPNE.json
+index 8c439c1..15a0cba 100644
+--- a/unittests/InstructionCountCI/Secondary_REPNE.json
++++ b/unittests/InstructionCountCI/Secondary_REPNE.json
+@@ -10,7 +10,7 @@
+       "FCMA",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "movsd xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json b/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json
+index b64b341..60c8a7b 100644
+--- a/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json
++++ b/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "addsubps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json b/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json
+index 43a0d31..293a386 100644
+--- a/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json
++++ b/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json
+@@ -10,7 +10,7 @@
+       "FCMA",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvtpd2dq xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json b/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json
+index 8816039..2055d63 100644
+--- a/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json
++++ b/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "cvttss2si eax, xmm0": {
+diff --git a/unittests/InstructionCountCI/Secondary_SVE128.json b/unittests/InstructionCountCI/Secondary_SVE128.json
+index 203fa9f..fb14867 100644
+--- a/unittests/InstructionCountCI/Secondary_SVE128.json
++++ b/unittests/InstructionCountCI/Secondary_SVE128.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "movmskps eax, xmm0": {
+diff --git a/unittests/InstructionCountCI/VEX_map1.json b/unittests/InstructionCountCI/VEX_map1.json
+index 9b6577e..6620377 100644
+--- a/unittests/InstructionCountCI/VEX_map1.json
++++ b/unittests/InstructionCountCI/VEX_map1.json
+@@ -13,7 +13,7 @@
+       "FLAGM2",
+       "FRINTTS"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vmovups xmm0, xmm0": {
+@@ -1042,9 +1042,9 @@
+         "Map 1 0b01 0x70 128-bit"
+       ],
+       "ExpectedArm64ASM": [
+-        "ldr x0, [x28, #2552]",
+-        "ldr q2, [x0, #16]",
+-        "tbl v16.16b, {v17.16b}, v2.16b"
++        "dup v2.4s, v17.s[0]",
++        "mov v16.16b, v2.16b",
++        "mov v16.s[0], v17.s[1]"
+       ]
+     },
+     "vpshufd xmm0, xmm1, 10b": {
+@@ -1053,9 +1053,9 @@
+         "Map 1 0b01 0x70 128-bit"
+       ],
+       "ExpectedArm64ASM": [
+-        "ldr x0, [x28, #2552]",
+-        "ldr q2, [x0, #32]",
+-        "tbl v16.16b, {v17.16b}, v2.16b"
++        "dup v2.4s, v17.s[0]",
++        "mov v16.16b, v2.16b",
++        "mov v16.s[0], v17.s[2]"
+       ]
+     },
+     "vpshufd xmm0, xmm1, 11b": {
+@@ -1064,9 +1064,9 @@
+         "Map 1 0b01 0x70 128-bit"
+       ],
+       "ExpectedArm64ASM": [
+-        "ldr x0, [x28, #2552]",
+-        "ldr q2, [x0, #48]",
+-        "tbl v16.16b, {v17.16b}, v2.16b"
++        "dup v2.4s, v17.s[0]",
++        "mov v16.16b, v2.16b",
++        "mov v16.s[0], v17.s[3]"
+       ]
+     },
+     "vpshufd xmm0, xmm1, 11100100b": {
+@@ -1100,12 +1100,12 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov z2.q, z17.q[1]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #16]",
+-        "tbl v2.16b, {v2.16b}, v3.16b",
+-        "tbl v3.16b, {v17.16b}, v3.16b",
+-        "mov z1.q, q2",
+-        "mov z16.d, z3.d",
++        "dup v3.4s, v2.s[0]",
++        "mov v3.s[0], v2.s[1]",
++        "dup v2.4s, v17.s[0]",
++        "mov v2.s[0], v17.s[1]",
++        "mov z1.q, q3",
++        "mov z16.d, z2.d",
+         "not p0.b, p7/z, p6.b",
+         "mov z16.b, p0/m, z1.b"
+       ]
+@@ -1117,12 +1117,12 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov z2.q, z17.q[1]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #32]",
+-        "tbl v2.16b, {v2.16b}, v3.16b",
+-        "tbl v3.16b, {v17.16b}, v3.16b",
+-        "mov z1.q, q2",
+-        "mov z16.d, z3.d",
++        "dup v3.4s, v2.s[0]",
++        "mov v3.s[0], v2.s[2]",
++        "dup v2.4s, v17.s[0]",
++        "mov v2.s[0], v17.s[2]",
++        "mov z1.q, q3",
++        "mov z16.d, z2.d",
+         "not p0.b, p7/z, p6.b",
+         "mov z16.b, p0/m, z1.b"
+       ]
+@@ -1134,12 +1134,12 @@
+       ],
+       "ExpectedArm64ASM": [
+         "mov z2.q, z17.q[1]",
+-        "ldr x0, [x28, #2552]",
+-        "ldr q3, [x0, #48]",
+-        "tbl v2.16b, {v2.16b}, v3.16b",
+-        "tbl v3.16b, {v17.16b}, v3.16b",
+-        "mov z1.q, q2",
+-        "mov z16.d, z3.d",
++        "dup v3.4s, v2.s[0]",
++        "mov v3.s[0], v2.s[3]",
++        "dup v2.4s, v17.s[0]",
++        "mov v2.s[0], v17.s[3]",
++        "mov z1.q, q3",
++        "mov z16.d, z2.d",
+         "not p0.b, p7/z, p6.b",
+         "mov z16.b, p0/m, z1.b"
+       ]
+diff --git a/unittests/InstructionCountCI/VEX_map1_FCMA.json b/unittests/InstructionCountCI/VEX_map1_FCMA.json
+index 1ed51fe..55728fb 100644
+--- a/unittests/InstructionCountCI/VEX_map1_FCMA.json
++++ b/unittests/InstructionCountCI/VEX_map1_FCMA.json
+@@ -8,7 +8,7 @@
+       "FCMA"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vaddsubpd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map1_FRINTTS.json b/unittests/InstructionCountCI/VEX_map1_FRINTTS.json
+index f8b3ae6..71ede2d 100644
+--- a/unittests/InstructionCountCI/VEX_map1_FRINTTS.json
++++ b/unittests/InstructionCountCI/VEX_map1_FRINTTS.json
+@@ -13,7 +13,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vcvttss2si eax, xmm0": {
+diff --git a/unittests/InstructionCountCI/VEX_map2.json b/unittests/InstructionCountCI/VEX_map2.json
+index ffebcc0..0558d26 100644
+--- a/unittests/InstructionCountCI/VEX_map2.json
++++ b/unittests/InstructionCountCI/VEX_map2.json
+@@ -14,7 +14,7 @@
+       "I8MM",
+       "DOTPROD"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpshufb xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map2_DOTPROD.json b/unittests/InstructionCountCI/VEX_map2_DOTPROD.json
+index 4dc42e4..96b2321 100644
+--- a/unittests/InstructionCountCI/VEX_map2_DOTPROD.json
++++ b/unittests/InstructionCountCI/VEX_map2_DOTPROD.json
+@@ -13,7 +13,7 @@
+       "SVEBITPERM",
+       "I8MM"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map2_I8MM.json b/unittests/InstructionCountCI/VEX_map2_I8MM.json
+index 33ae658..6e703dd 100644
+--- a/unittests/InstructionCountCI/VEX_map2_I8MM.json
++++ b/unittests/InstructionCountCI/VEX_map2_I8MM.json
+@@ -12,7 +12,7 @@
+       "FLAGM2",
+       "SVEBITPERM"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map2_svebitperm.json b/unittests/InstructionCountCI/VEX_map2_svebitperm.json
+index 1b44f99..a357103 100644
+--- a/unittests/InstructionCountCI/VEX_map2_svebitperm.json
++++ b/unittests/InstructionCountCI/VEX_map2_svebitperm.json
+@@ -11,7 +11,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "pext eax, ebx, ecx": {
+diff --git a/unittests/InstructionCountCI/VEX_map3.json b/unittests/InstructionCountCI/VEX_map3.json
+index 5a2e713..5db28aa 100644
+--- a/unittests/InstructionCountCI/VEX_map3.json
++++ b/unittests/InstructionCountCI/VEX_map3.json
+@@ -8,7 +8,7 @@
+     "DisabledHostFeatures": [
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpermq ymm0, ymm1, 1": {
+diff --git a/unittests/InstructionCountCI/VEX_map_group.json b/unittests/InstructionCountCI/VEX_map_group.json
+index 764229e..61268c0 100644
+--- a/unittests/InstructionCountCI/VEX_map_group.json
++++ b/unittests/InstructionCountCI/VEX_map_group.json
+@@ -9,7 +9,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "vpsrlw xmm0, xmm1, 0": {
+diff --git a/unittests/InstructionCountCI/X87ldst-SVE.json b/unittests/InstructionCountCI/X87ldst-SVE.json
+index 2a2d71d..95def23 100644
+--- a/unittests/InstructionCountCI/X87ldst-SVE.json
++++ b/unittests/InstructionCountCI/X87ldst-SVE.json
+@@ -11,7 +11,7 @@
+       "FLAGM2",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "fstp tword [rax]": {
+diff --git a/unittests/InstructionCountCI/x87.json b/unittests/InstructionCountCI/x87.json
+index 04c0fe7..22c3191 100644
+--- a/unittests/InstructionCountCI/x87.json
++++ b/unittests/InstructionCountCI/x87.json
+@@ -10,7 +10,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/x87_32Bit.json b/unittests/InstructionCountCI/x87_32Bit.json
+index 8640598..31e7af5 100644
+--- a/unittests/InstructionCountCI/x87_32Bit.json
++++ b/unittests/InstructionCountCI/x87_32Bit.json
+@@ -10,7 +10,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "Multiple fld/fst": {
+diff --git a/unittests/InstructionCountCI/x87_f64.json b/unittests/InstructionCountCI/x87_f64.json
+index 22123f4..bd813d0 100644
+--- a/unittests/InstructionCountCI/x87_f64.json
++++ b/unittests/InstructionCountCI/x87_f64.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/x87_f64_32Bit.json b/unittests/InstructionCountCI/x87_f64_32Bit.json
+index 97e549e..33140e0 100644
+--- a/unittests/InstructionCountCI/x87_f64_32Bit.json
++++ b/unittests/InstructionCountCI/x87_f64_32Bit.json
+@@ -15,7 +15,7 @@
+       "SVE256",
+       "CSSC"
+     ],
+-    "BinaryCacheVersion": 34347
++    "BinaryCacheVersion": 34603
+   },
+   "Instructions": {
+     "fstp dword [ebx*4+0x204a20]": {

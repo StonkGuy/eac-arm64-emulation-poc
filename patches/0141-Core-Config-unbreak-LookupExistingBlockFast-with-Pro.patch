@@ -1,0 +1,54 @@
+From 930de5d8415a23db8013e86a206bd3801e0c00fd Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:07:56 +0100
+Subject: [PATCH] Core/Config: unbreak LookupExistingBlockFast with
+ ProfileStats and default ProfileStats to 0
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp | 6 +++++-
+ Source/Steam/ConfigTemplate.json       | 2 +-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index b4324db..9984b6d 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1043,6 +1043,7 @@ __attribute__((noinline)) uintptr_t ContextImpl::LookupExistingBlockColdImpl(Con
+     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+   }
+ 
++  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
+   return CandidateHost;
+ }
+ 
+@@ -1073,7 +1074,7 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
+   uint32_t ColdFlags = 0;
+ 
+   auto* Thread = Frame->Thread;
+-  if (Thread->ThreadStats || Thread->CPUBackend->HasCodeBufferUpdate()) {
++  if (Thread->CPUBackend->HasCodeBufferUpdate()) {
+     ColdFlags = COLD_DO_LOOKUP;
+   } else {
+     auto* Shared = Thread->LookupCache->Shared;
+@@ -1154,6 +1155,9 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
+   if (ColdFlags != 0) {
+     return LookupExistingBlockColdTail(UnlockCTX, Frame, GuestRIP, Host, ColdFlags);
+   }
++  if (auto* Stats = Frame->Thread->ThreadStats) {
++    Stats->AccumulatedCacheMissCount += 1;
++  }
+   return Host;
+ }
+ 
+diff --git a/Source/Steam/ConfigTemplate.json b/Source/Steam/ConfigTemplate.json
+index 99890d3..e61ae71 100644
+--- a/Source/Steam/ConfigTemplate.json
++++ b/Source/Steam/ConfigTemplate.json
+@@ -5,6 +5,6 @@
+         "RootFS": "@FEX_ROOTFS_PATH@/",
+         "ThunkHostLibs": "@FEX_COMPAT_TOOL@/usr/lib/aarch64-linux-gnu/fex-emu/HostThunks",
+         "ThunkGuestLibs": "@FEX_COMPAT_TOOL@/usr/share/fex-emu/GuestThunks",
+-        "ProfileStats": "1"
++        "ProfileStats": "0"
+     }
+ }

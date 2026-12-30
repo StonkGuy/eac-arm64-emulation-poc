@@ -1,0 +1,168 @@
+From a4b2534f16951b7118c24a0006edab22f5d7b9a8 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:52:15 +0100
+Subject: [PATCH] SignalDelegator: override deferred frame host mask across
+ DeferGuard
+
+When an async signal arrives inside GuestSigProcMask or GuestSigSuspend's
+DeferredSignalRefCountGuard before SYS_rt_sigprocmask runs,
+HandleGuestSignal saves the pre-syscall uc_sigmask in Top.SigMask. On
+~DeferGuard fault, restoring that stale Top.SigMask overwrote the newly
+requested host mask.
+
+Track DeferredHostMaskOverrideBase around DeferGuard and update deferred
+frames at or above that base to (CurrentSignalMask & ~RequiredSignalsMask)
+when unwinding the InterruptFaultPage fault. Also retry -EINTR in
+vma_signal_test's read_kernel_sigblk, add hex mismatch diagnostics, and
+test both SIG_BLOCK and SIG_UNBLOCK across 2000 nested iterations.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ .../LinuxSyscalls/SignalDelegator.cpp         | 69 ++++++++++++-------
+ .../LinuxSyscalls/ThreadManager.h             |  3 +
+ 2 files changed, 47 insertions(+), 25 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 40c7a7a..eeb64a0 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -31,6 +31,7 @@ $end_info$
+ #include <cstddef>
+ #include <cstring>
+ #include <functional>
++#include <limits>
+ #include <linux/futex.h>
+ #include <syscall.h>
+ #include <sys/mman.h>
+@@ -796,9 +797,19 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       const auto& Top = ThreadObject->SignalInfo.DeferredSignalFrames.back();
+       Signal = Top.Signal;
+       SigInfo = Top.Info;
+-      // sig mask has been updated at the defer time, recover the original mask
+-      memcpy(&_context->uc_sigmask, &Top.SigMask, sizeof(uint64_t));
+-      ThreadObject->SignalInfo.CurrentHostSignalMask = Top.SigMask;
++      // sig mask has been updated at the defer time, recover the original mask (or updated mask if a mask syscall updated it)
++      uint64_t RestoredHostMask = Top.SigMask;
++      const size_t OverrideBase = ThreadObject->SignalInfo.DeferredHostMaskOverrideBase;
++      if (OverrideBase < ThreadObject->SignalInfo.DeferredSignalFrames.size()) {
++        RestoredHostMask =
++          ThreadObject->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
++        for (size_t i = OverrideBase; i < ThreadObject->SignalInfo.DeferredSignalFrames.size(); ++i) {
++          ThreadObject->SignalInfo.DeferredSignalFrames[i].SigMask = RestoredHostMask;
++        }
++        ThreadObject->SignalInfo.DeferredHostMaskOverrideBase = std::numeric_limits<size_t>::max();
++      }
++      memcpy(&_context->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
++      ThreadObject->SignalInfo.CurrentHostSignalMask = RestoredHostMask;
+       ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+       ThreadObject->SignalInfo.DeferredSignalFrames.pop_back();
+ 
+@@ -1498,6 +1509,27 @@ static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
+   }
+ }
+ 
++static void SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint64_t RequiredMask, size_t DeferredCountAtEntry) {
++  const uint64_t HostMask = Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredMask;
++  Thread->SignalInfo.DeferredHostMaskOverrideBase = DeferredCountAtEntry;
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  // Now actually set the host mask when it differs from the kernel's current mask (or cache is invalid).
++  // This will hide from the guest that we are not actually setting all of the masks it wants.
++  if (!Thread->SignalInfo.CurrentHostSignalMaskValid || HostMask != Thread->SignalInfo.CurrentHostSignalMask) {
++    if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
++      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
++      if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
++        Thread->SignalInfo.CurrentHostSignalMask = HostMask;
++        Thread->SignalInfo.CurrentHostSignalMaskValid = true;
++      } else {
++        Thread->SignalInfo.CurrentHostSignalMaskValid = false;
++      }
++    } else {
++      Thread->SignalInfo.CurrentHostSignalMaskValid = false;
++    }
++  }
++}
++
+ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset) {
+   // The order in which we handle signal mask setting is important here
+   // old and new can point to the same location in memory.
+@@ -1517,7 +1549,9 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread,
+     }
+ 
+     // Defer async signals across the mask + SYS_rt_sigprocmask update so an arriving handler cannot
+-    // observe a half-updated mask or clobber CurrentHostSignalMask via RestoreThreadState.
++    // observe a half-updated mask or restore a stale Top.SigMask / CurrentHostSignalMask.
++    const size_t DeferredCountAtEntry = Thread->SignalInfo.DeferredSignalFrames.size();
++    const size_t PrevOverrideBase = Thread->SignalInfo.DeferredHostMaskOverrideBase;
+     {
+       FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
+ 
+@@ -1529,18 +1563,9 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread,
+         Thread->SignalInfo.CurrentSignalMask.Val = SetVal;
+       }
+ 
+-      const uint64_t HostMask = Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
+-      // Now actually set the host mask when it differs from the kernel's current mask (or cache is invalid).
+-      // This will hide from the guest that we are not actually setting all of the masks it wants.
+-      if (!Thread->SignalInfo.CurrentHostSignalMaskValid || HostMask != Thread->SignalInfo.CurrentHostSignalMask) {
+-        const size_t DeferredCountBefore = Thread->SignalInfo.DeferredSignalFrames.size();
+-        ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+-        if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountBefore) {
+-          Thread->SignalInfo.CurrentHostSignalMask = HostMask;
+-          Thread->SignalInfo.CurrentHostSignalMaskValid = true;
+-        }
+-      }
++      SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry);
+     }
++    Thread->SignalInfo.DeferredHostMaskOverrideBase = PrevOverrideBase;
+ 
+     // Wine brackets every server call with a block/restore pair (tens of thousands per second): only the ones made inside a guest
+     // signal handler are interesting.
+@@ -1615,23 +1640,17 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
+ 
+   // Restore Previous signal mask if no waking handler consumed PendingSigSuspendRestore (or without SignalMaskFix),
+   // and resync the kernel mask if CurrentHostSignalMask disagrees with the resulting guest mask.
++  const size_t DeferredCountAtEntry = Thread->SignalInfo.DeferredSignalFrames.size();
++  const size_t PrevOverrideBase = Thread->SignalInfo.DeferredHostMaskOverrideBase;
+   {
+     FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
+     if (Thread->SignalInfo.PendingSigSuspendRestore || !SignalMaskFix()) {
+       Thread->SignalInfo.CurrentSignalMask = Thread->SignalInfo.PreviousSuspendMask;
+     }
+     Thread->SignalInfo.PendingSigSuspendRestore = false;
+-    const uint64_t ExpectedHostMask =
+-      Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
+-    if (!Thread->SignalInfo.CurrentHostSignalMaskValid || Thread->SignalInfo.CurrentHostSignalMask != ExpectedHostMask) {
+-      const size_t DeferredCountBefore = Thread->SignalInfo.DeferredSignalFrames.size();
+-      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &ExpectedHostMask, nullptr, 8);
+-      if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountBefore) {
+-        Thread->SignalInfo.CurrentHostSignalMask = ExpectedHostMask;
+-        Thread->SignalInfo.CurrentHostSignalMaskValid = true;
+-      }
+-    }
++    SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry);
+   }
++  Thread->SignalInfo.DeferredHostMaskOverrideBase = PrevOverrideBase;
+ 
+   CheckForPendingSignals(Thread);
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+index d2903d0..606eab0 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+@@ -27,6 +27,7 @@ $end_info$
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <limits>
+ #include <mutex>
+ #include <optional>
+ #include <sys/stat.h>
+@@ -84,6 +85,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
+     bool CurrentHostSignalMaskValid {};
+     bool PendingSigSuspendRestore {};
+     bool HostReturnMaskInvalid {};
++    // Deferred signal frame base index whose Top.SigMask must be overridden when DeferGuard exits.
++    size_t DeferredHostMaskOverrideBase {std::numeric_limits<size_t>::max()};
+     // The mask prior to a suspend
+     FEX::HLE::GuestSAMask PreviousSuspendMask {};
+ 

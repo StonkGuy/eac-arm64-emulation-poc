@@ -1,0 +1,210 @@
+From 5c795e166fc8634714d54179a7582d457b45f092 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:10:56 +0100
+Subject: [PATCH] FEXCore/LookupCache: enable L1 THP, tune dynamic L1 sizing,
+ drop preserve_all on stats slow path
+
+---
+ FEXCore/Source/Interface/Core/LookupCache.cpp | 22 +++++------
+ FEXCore/Source/Interface/Core/LookupCache.h   | 19 ++++-----
+ FEXCore/unittests/APITests/LookupCache.cpp    | 39 +++++++++++++------
+ 3 files changed, 47 insertions(+), 33 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 54926f0..0460ee2 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -27,7 +27,8 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   : ctx {CTX}
+   , LastPeriod {std::chrono::steady_clock::now()} {
+ 
+-  TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE + MAX_L1_SIZE;
++  const size_t L2Size = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE;
++  TotalCacheSize = L2Size + MAX_L1_SIZE;
+ 
+   // Block cache ends up looking like this
+   // PageMemoryMap[VirtualMemoryRegion >> 12]
+@@ -44,11 +45,10 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
+ 
+-  // Disable THP on the Lookup cache.
+-  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
++  // Disable THP on the sparse L2 page-pointer/page-memory region only.
++  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), L2Size, FEXCore::Allocator::THPControl::Disable);
+ 
+-  FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer),
+-                                  ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
++  FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer), L2Size);
+   CTX->SyscallHandler->MarkOvercommitRange(PagePointer, TotalCacheSize);
+ 
+   // Allocate our memory backing our pages
+@@ -58,19 +58,15 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   // Can end up being inefficient if we compile a small number of blocks per page
+   PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
+ 
+-  // L1 Cache
++  // L1 Cache: enable THP (MADV_HUGEPAGE) on the dense L1 lookup array to reduce dTLB pressure.
+   L1Pointer = PageMemory + CODE_SIZE;
++  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE, FEXCore::Allocator::THPControl::Enable);
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+ 
+   VirtualMemSize = ctx->Config.VirtualMemSize;
+ 
+-  if (DynamicL1Cache()) {
+-    // Start at minimum size when dynamic.
+-    L1PointerMask = MIN_L1_ENTRIES - 1;
+-  } else {
+-    // Start at maximum instead.
+-    L1PointerMask = MAX_L1_ENTRIES - 1;
+-  }
++  CurrentL1Entries = DynamicL1Cache() ? MIN_L1_ENTRIES : MAX_L1_ENTRIES;
++  L1PointerMask = CurrentL1Entries - 1;
+ }
+ 
+ LookupCache::~LookupCache() {
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 3d40f95..200c4d0 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -13,6 +13,7 @@
+ #include <FEXCore/fextl/vector.h>
+ #include <FEXCore/fextl/memory_resource.h>
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdint>
+ #include <cstring>
+@@ -562,7 +563,7 @@ public:
+   }
+ 
+ private:
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  __attribute__((noinline)) void
+   UpdateDynamicL1StatsSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+     const auto CurrentTime = std::chrono::steady_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+@@ -576,14 +577,14 @@ private:
+           // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+ 
+-          CurrentL1Entries <<= 1;
++          CurrentL1Entries = std::min(CurrentL1Entries << 2, MAX_L1_ENTRIES);
+           L1PointerMask = CurrentL1Entries - 1;
+ 
+           // Update the thread's L1 pointer mask to increase how much cache it uses.
+           // Since we're in C-code, this is safe to update here.
+           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+ 
+-          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
++          // Re-populate our cached entry after clearing L1 for the wider mask.
+           AddL1Entry(GuestAddress, HostCode);
+         }
+       } else if (ScaledHits < static_cast<__uint128_t>(DynamicL1CacheDecreaseCountHeuristic()) * PeriodMs) {
+@@ -596,7 +597,7 @@ private:
+           size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
+           FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+ 
+-          // Update the thread's L1 pointer mask to increase how much cache it uses.
++          // Update the thread's L1 pointer mask to decrease how much cache it uses.
+           // Since we're in C-code, this is safe to update here.
+           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+         }
+@@ -716,14 +717,14 @@ private:
+   FEXCore::Context::ContextImpl* ctx;
+   size_t CurrentL1Entries = MIN_L1_ENTRIES;
+   std::chrono::steady_clock::time_point LastPeriod {};
+-  constexpr static std::chrono::seconds SamplePeriod {1};
++  constexpr static std::chrono::milliseconds SamplePeriod {250};
+   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
+ 
+-  // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
+-  // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
+-  constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
+-  constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
++  // Start with 32k entries in L1 (512 KiB per thread) to avoid cold ramp-up churn.
++  // Cap at 512k entries (8 MiB per thread) to bound multi-thread RAM and stay L2-friendly.
++  constexpr static size_t MIN_L1_ENTRIES = 32 * 1024;  // Must be a power of 2
++  constexpr static size_t MAX_L1_ENTRIES = 512 * 1024; // Must be a power of 2
+ 
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index b0237f8..1858f46 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -202,31 +202,48 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange hug
+ }
+ 
+ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1024 steady_clock sampling") {
+-  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
+-  constexpr size_t DoubledScaledMask = (16384 - 1) << 4;
++  constexpr size_t InitialScaledMask = (32768 - 1) << 4;
++  constexpr size_t QuadrupledScaledMask = (131072 - 1) << 4;
++  constexpr size_t MaxScaledMask = (524288 - 1) << 4;
+   REQUIRE(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
+ 
+-  // 2047 hits within < 1s: hit #1024 checks steady_clock, sees Period < 1s, and keeps L2L3CacheHits == 1024 without resetting.
++  // 2047 hits within < 250ms: hit #1024 checks steady_clock, sees Period < 250ms, and keeps L2L3CacheHits == 1024 without resetting.
+   for (size_t i = 0; i < 2047; ++i) {
+     Cache()->UpdateDynamicL1Stats(Thread, 0x1000ULL + i * 16, 0x400000ULL + i * 16);
+   }
+   CHECK(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
+ 
+-  // Sleep past SamplePeriod (1s); the 2048th hit has (L2L3CacheHits & 0x3FF) == 0 with L2L3CacheHits == 2048 (~1860/s >= 250/s).
+-  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++  // Sleep past SamplePeriod (250ms); the 2048th hit scales 4x (32768 -> 131072).
++  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+   constexpr uint64_t FinalGuest = 0x2000ULL;
+   constexpr uint64_t FinalHost = 0xDEAD0000ULL;
+   Cache()->UpdateDynamicL1Stats(Thread, FinalGuest, FinalHost);
+ 
+-  CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+-  CHECK(Thread->CurrentFrame->State.L1Mask == DoubledScaledMask);
++  CHECK(Cache()->GetScaledL1PointerMask() == QuadrupledScaledMask);
++  CHECK(Thread->CurrentFrame->State.L1Mask == QuadrupledScaledMask);
+   CHECK(HasL1Entry(FinalGuest, FinalHost));
+ 
+-  // Subsequent 1024 hits within < 1s after the reset do not trigger another scale step.
++  // Subsequent 1024 hits within < 250ms after the reset do not trigger another scale step.
+   for (size_t i = 0; i < 1024; ++i) {
+     Cache()->UpdateDynamicL1Stats(Thread, 0x3000ULL + i * 16, 0x500000ULL + i * 16);
+   }
+-  CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
++  CHECK(Cache()->GetScaledL1PointerMask() == QuadrupledScaledMask);
++
++  // Next 250ms sample grows 4x to the 524288 cap, and subsequent samples remain capped.
++  for (size_t i = 0; i < 1023; ++i) {
++    Cache()->UpdateDynamicL1Stats(Thread, 0x4000ULL + i * 16, 0x600000ULL + i * 16);
++  }
++  std::this_thread::sleep_for(std::chrono::milliseconds(300));
++  Cache()->UpdateDynamicL1Stats(Thread, 0x5000ULL, 0xBEEF0000ULL);
++  CHECK(Cache()->GetScaledL1PointerMask() == MaxScaledMask);
++  CHECK(Thread->CurrentFrame->State.L1Mask == MaxScaledMask);
++
++  for (size_t i = 0; i < 1023; ++i) {
++    Cache()->UpdateDynamicL1Stats(Thread, 0x6000ULL + i * 16, 0x700000ULL + i * 16);
++  }
++  std::this_thread::sleep_for(std::chrono::milliseconds(300));
++  Cache()->UpdateDynamicL1Stats(Thread, 0x7000ULL, 0xCAFE0000ULL);
++  CHECK(Cache()->GetScaledL1PointerMask() == MaxScaledMask);
+ }
+ 
+ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - ClearCache resets BlockLinks, BlockList, and CodePages") {
+@@ -358,13 +375,13 @@ TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit t
+   auto* Thread = CTX->CreateThread(nullptr);
+   REQUIRE(Thread != nullptr);
+ 
+-  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
++  constexpr size_t InitialScaledMask = (32768 - 1) << 4;
+   REQUIRE(Thread->LookupCache->GetScaledL1PointerMask() == InitialScaledMask);
+ 
+   for (size_t i = 0; i < 1023; ++i) {
+     Thread->LookupCache->UpdateDynamicL1Stats(Thread, 0x1000ULL + i * 16, 0x400000ULL + i * 16);
+   }
+-  std::this_thread::sleep_for(std::chrono::milliseconds(1050));
++  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+   Thread->LookupCache->UpdateDynamicL1Stats(Thread, 0x2000ULL, 0x500000ULL);
+ 
+   // With __uint128_t comparison, UINT64_MAX * PeriodMs does not wrap and falsely trigger L1 growth.

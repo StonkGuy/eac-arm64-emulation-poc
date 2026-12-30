@@ -1,0 +1,155 @@
+From f9e7feff17809caf9cb0e26939d7f2e529dfa22d Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:08:35 +0100
+Subject: [PATCH] LookupCache: shrink initial L1 to 128 KiB and defer THP until
+ 2 MiB promotion
+
+---
+ FEXCore/Source/Interface/Core/LookupCache.cpp | 12 ++++++++--
+ FEXCore/Source/Interface/Core/LookupCache.h   | 23 +++++++++++++++++--
+ FEXCore/unittests/APITests/LookupCache.cpp    | 19 +++++++++++----
+ 3 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index e339869..be41633 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -63,15 +63,23 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   // Can end up being inefficient if we compile a small number of blocks per page
+   PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
+ 
+-  // L1 Cache: enable THP (MADV_HUGEPAGE) on the dense L1 lookup array to reduce dTLB pressure.
++  // L1 Cache: keep THP disabled until a thread promotes to >= 2 MiB to avoid per-thread 2 MiB fault bloat.
+   L1Pointer = PageMemory + CODE_SIZE;
+-  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE, FEXCore::Allocator::THPControl::Enable);
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+ 
+   VirtualMemSize = ctx->Config.VirtualMemSize;
+ 
+   CurrentL1Entries = DynamicL1Cache() ? MIN_L1_ENTRIES : MAX_L1_ENTRIES;
+   L1PointerMask = CurrentL1Entries - 1;
++
++  const size_t InitialL1Bytes = CurrentL1Entries * sizeof(LookupCacheEntry);
++  if (InitialL1Bytes >= L1_THP_PROMOTE_BYTES) {
++    FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), InitialL1Bytes, FEXCore::Allocator::THPControl::Enable);
++    L1THPEnabled = true;
++  } else {
++    FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE, FEXCore::Allocator::THPControl::Disable);
++    L1THPEnabled = false;
++  }
+ }
+ 
+ LookupCache::~LookupCache() {
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 93f642d..b90ba20 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -722,6 +722,13 @@ private:
+           CurrentL1Entries = std::min(CurrentL1Entries << 2, MAX_L1_ENTRIES);
+           L1PointerMask = CurrentL1Entries - 1;
+ 
++          const size_t NewBytes = CurrentL1Entries * sizeof(LookupCacheEntry);
++          if (NewBytes >= L1_THP_PROMOTE_BYTES) {
++            FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), NewBytes,
++                                                  FEXCore::Allocator::THPControl::Enable);
++            L1THPEnabled = true;
++          }
++
+           // Update the thread's L1 pointer mask to increase how much cache it uses.
+           // Since we're in C-code, this is safe to update here.
+           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+@@ -734,6 +741,16 @@ private:
+           CurrentL1Entries >>= 1;
+           L1PointerMask = CurrentL1Entries - 1;
+ 
++          const size_t NewBytes = CurrentL1Entries * sizeof(LookupCacheEntry);
++          if (L1THPEnabled && NewBytes < L1_THP_PROMOTE_BYTES) {
++            FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE,
++                                                  FEXCore::Allocator::THPControl::Disable);
++            L1THPEnabled = false;
++          } else if (L1THPEnabled) {
++            FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer + NewBytes), MAX_L1_SIZE - NewBytes,
++                                                  FEXCore::Allocator::THPControl::Disable);
++          }
++
+           // Madvise the entries that we are dropping. Gives the memory back to the OS.
+           LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+           size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
+@@ -866,6 +883,7 @@ private:
+ 
+   FEXCore::Context::ContextImpl* ctx;
+   size_t CurrentL1Entries = MIN_L1_ENTRIES;
++  bool L1THPEnabled {false};
+ #ifdef ARCHITECTURE_arm64
+   uint64_t LastPeriodCycles {};
+ #else
+@@ -875,10 +893,11 @@ private:
+   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
+ 
+-  // Start with 32k entries in L1 (512 KiB per thread) to avoid cold ramp-up churn.
++  // Start with 8k entries in L1 (128 KiB per thread) to avoid cold/idle thread THP bloat.
+   // Cap at 512k entries (8 MiB per thread) to bound multi-thread RAM and stay L2-friendly.
+-  constexpr static size_t MIN_L1_ENTRIES = 32 * 1024;  // Must be a power of 2
++  constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;   // Must be a power of 2
+   constexpr static size_t MAX_L1_ENTRIES = 512 * 1024; // Must be a power of 2
++  constexpr static size_t L1_THP_PROMOTE_BYTES = 2 * 1024 * 1024;
+ 
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index bbd23be..c834b19 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -204,8 +204,9 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - InvalidateCacheRange hug
+ }
+ 
+ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1024 steady_clock sampling") {
+-  constexpr size_t InitialScaledMask = (32768 - 1) << 4;
+-  constexpr size_t QuadrupledScaledMask = (131072 - 1) << 4;
++  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
++  constexpr size_t QuadrupledScaledMask = (32768 - 1) << 4;
++  constexpr size_t Step2ScaledMask = (131072 - 1) << 4;
+   constexpr size_t MaxScaledMask = (524288 - 1) << 4;
+   REQUIRE(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
+ 
+@@ -215,7 +216,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
+   }
+   CHECK(Cache()->GetScaledL1PointerMask() == InitialScaledMask);
+ 
+-  // Sleep past SamplePeriod (250ms); the 2048th hit scales 4x (32768 -> 131072).
++  // Sleep past SamplePeriod (250ms); the 2048th hit scales 4x (8192 -> 32768).
+   std::this_thread::sleep_for(std::chrono::milliseconds(300));
+   constexpr uint64_t FinalGuest = 0x2000ULL;
+   constexpr uint64_t FinalHost = 0xDEAD0000ULL;
+@@ -231,12 +232,20 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
+   }
+   CHECK(Cache()->GetScaledL1PointerMask() == QuadrupledScaledMask);
+ 
+-  // Next 250ms sample grows 4x to the 524288 cap, and subsequent samples remain capped.
++  // Next 250ms sample grows 4x (32768 -> 131072), then to the 524288 cap, and subsequent samples remain capped.
+   for (size_t i = 0; i < 1023; ++i) {
+     Cache()->UpdateDynamicL1Stats(Thread, 0x4000ULL + i * 16, 0x600000ULL + i * 16);
+   }
+   std::this_thread::sleep_for(std::chrono::milliseconds(300));
+   Cache()->UpdateDynamicL1Stats(Thread, 0x5000ULL, 0xBEEF0000ULL);
++  CHECK(Cache()->GetScaledL1PointerMask() == Step2ScaledMask);
++  CHECK(Thread->CurrentFrame->State.L1Mask == Step2ScaledMask);
++
++  for (size_t i = 0; i < 1023; ++i) {
++    Cache()->UpdateDynamicL1Stats(Thread, 0x5800ULL + i * 16, 0x680000ULL + i * 16);
++  }
++  std::this_thread::sleep_for(std::chrono::milliseconds(300));
++  Cache()->UpdateDynamicL1Stats(Thread, 0x5E00ULL, 0xF00D0000ULL);
+   CHECK(Cache()->GetScaledL1PointerMask() == MaxScaledMask);
+   CHECK(Thread->CurrentFrame->State.L1Mask == MaxScaledMask);
+ 
+@@ -377,7 +386,7 @@ TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit t
+   auto* Thread = CTX->CreateThread(nullptr);
+   REQUIRE(Thread != nullptr);
+ 
+-  constexpr size_t InitialScaledMask = (32768 - 1) << 4;
++  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
+   REQUIRE(Thread->LookupCache->GetScaledL1PointerMask() == InitialScaledMask);
+ 
+   for (size_t i = 0; i < 1023; ++i) {

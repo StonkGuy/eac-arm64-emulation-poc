@@ -1,0 +1,44 @@
+From 536561dc698558594d734f02498085446b8eeef6 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:15:14 +0100
+Subject: [PATCH] APITests/DiskCache: add missing OpcodeDispatcher and
+ SourcecodeResolver includes
+
+- Include Interface/Core/OpcodeDispatcher.h for FEXCore::IR::OpDispatchBuilder.
+- Include FEXCore/HLE/SourcecodeResolver.h for FEXCore::HLE::SourcecodeMap.
+- Drop unused FileUtils.h and <algorithm> includes.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/unittests/APITests/DiskCache.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/unittests/APITests/DiskCache.cpp b/FEXCore/unittests/APITests/DiskCache.cpp
+index 1b07285..8ca3d7f 100644
+--- a/FEXCore/unittests/APITests/DiskCache.cpp
++++ b/FEXCore/unittests/APITests/DiskCache.cpp
+@@ -5,6 +5,7 @@
+ #include "Interface/Core/DiskCache.h"
+ #include "Interface/Core/Frontend.h"
+ #include "Interface/Core/LookupCache.h"
++#include "Interface/Core/OpcodeDispatcher.h"
+ 
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/CodeCache.h>
+@@ -15,15 +16,14 @@
+ #include <FEXCore/Core/HostFeatures.h>
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SourcecodeResolver.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+-#include <FEXCore/Utils/FileUtils.h>
+ #include <FEXCore/Utils/Threads.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/string.h>
+ 
+-#include <algorithm>
+ #include <array>
+ #include <cstdint>
+ #include <cstring>

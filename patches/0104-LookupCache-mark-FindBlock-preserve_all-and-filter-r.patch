@@ -1,0 +1,281 @@
+From 5f6a2274e5fa19a319e27e7b8326e12eac5b6e98 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 03:34:52 +0100
+Subject: [PATCH] LookupCache: mark FindBlock preserve_all and filter repeated
+ CachedCodePages checks
+
+LookupExistingBlockFast previously spilled and restored all 24 NEON registers (q8-q31) on every call because LookupCache::FindBlock used AAPCS64. Mark LookupCache::FindBlock with preserve_all, force-inline GuestToHostMap::FindBlock, outline L2 caching into a preserve_all slow path, and add a 256-entry KnownCachedBlocks filter to avoid repeated CachedCodePages lookups on warm L3 hits.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/LookupCache.cpp |   3 +
+ FEXCore/Source/Interface/Core/LookupCache.h   | 112 ++++++++++++------
+ FEXCore/unittests/APITests/LookupCache.cpp    |  53 +++++++++
+ 3 files changed, 129 insertions(+), 39 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index fef890d..540be63 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -13,6 +13,8 @@ $end_info$
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/LookupCache.h"
+ 
++#include <cstring>
++
+ namespace FEXCore {
+ GuestToHostMap::GuestToHostMap()
+   : BlockLinks_mbr {"FEXMem_BlockLinks"} {
+@@ -94,6 +96,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+   CachedCodePages.clear();
++  std::memset(KnownCachedBlocks, 0, sizeof(KnownCachedBlocks));
+ }
+ 
+ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 3444232..59cbd02 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -15,6 +15,7 @@
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <cstring>
+ #include <span>
+ #include <stddef.h>
+ #include <utility>
+@@ -144,7 +145,7 @@ struct GuestToHostMap {
+       .first->second;
+   }
+ 
+-  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
++  [[gnu::always_inline]] inline const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
+     auto HostCode = BlockList.find(Address);
+     if (HostCode == BlockList.end()) {
+       return nullptr;
+@@ -220,7 +221,7 @@ public:
+     Shared = &NewMap;
+   }
+ 
+-  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
++  FEXCORE_PRESERVE_ALL_ATTR uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+     if (L1Entry.GuestCode == Address) {
+@@ -314,6 +315,11 @@ public:
+   void AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken& lk) {
+     const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk);
+ 
++    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
++    if (Known.GuestCode == Address) {
++      Known = {};
++    }
++
+     // There is no need to update L1 or L2, they will get updated on first lookup
+     // However, adding to L1 here increases performance
+     CacheBlockMapping(Address, Entry, true, lk);
+@@ -326,6 +332,11 @@ public:
+ 
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
++    auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
++    if (Known.GuestCode == Address) {
++      Known = {};
++    }
++
+     // Do L1
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+     if (L1Entry.GuestCode == Address) {
+@@ -462,8 +473,18 @@ private:
+     }
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void InsertCachedCodePageSlow(uint64_t Page, uint64_t Address) {
+-    CachedCodePages[Page].insert(Address);
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  EnsureCachedCodePagesSlow(uint64_t Address, const GuestToHostMap::BlockEntry& Entry) {
++    for (const auto& CodePage : Entry.CodePages) {
++      const uint64_t Page = CodePage >> 12;
++      auto PageIt = CachedCodePages.find(Page);
++      if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) [[unlikely]] {
++        CachedCodePages[Page].insert(Address);
++      }
++    }
++    if (Address != 0) {
++      KnownCachedBlocks[KnownBlockIndex(Address)] = {Address, Entry.HostCode};
++    }
+   }
+ 
+   FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
+@@ -472,6 +493,37 @@ private:
+     CacheBlockMapping(FullAddress, Entry, false, lk);
+   }
+ 
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  CacheL2MappingSlow(uint64_t FullAddress, const GuestToHostMap::BlockEntry& Entry, const LookupCacheBaseLockToken& lk) {
++    // Do ful map
++    uint64_t Address = FullAddress & (VirtualMemSize - 1);
++
++    uint64_t PageOffset = Address & (0x0FFF);
++    Address >>= 12;
++
++    uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
++    uint64_t LocalPagePointer = Pointers[Address];
++    if (!LocalPagePointer) {
++      // We don't have a page pointer for this address
++      // Allocate one now if we can
++      uintptr_t NewPageBacking = AllocateBackingForPage();
++      if (!NewPageBacking) [[unlikely]] {
++        // Couldn't allocate, clear L2 and retry
++        ClearL2CacheAndRetry(FullAddress, Entry, lk);
++        return;
++      }
++      Pointers[Address] = NewPageBacking;
++      LocalPagePointer = NewPageBacking;
++    }
++
++    // Add the new pointer to the page block
++    auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
++
++    // This silently replaces existing mappings
++    BlockPointers[PageOffset].GuestCode = FullAddress;
++    BlockPointers[PageOffset].HostCode = Entry.HostCode;
++  }
++
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+     L1Entry.GuestCode = GuestAddress;
+@@ -479,46 +531,16 @@ private:
+   }
+ 
+   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+-    for (const auto& CodePage : Entry.CodePages) {
+-      const uint64_t Page = CodePage >> 12;
+-      auto PageIt = CachedCodePages.find(Page);
+-      if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) [[unlikely]] {
+-        InsertCachedCodePageSlow(Page, Address);
+-      }
++    const auto& Known = KnownCachedBlocks[KnownBlockIndex(Address)];
++    if (Address == 0 || Known.GuestCode != Address || Known.HostCode != Entry.HostCode) [[unlikely]] {
++      EnsureCachedCodePagesSlow(Address, Entry);
+     }
+ 
+     // Do L1
+     AddL1Entry(Address, Entry.HostCode);
+ 
+-    if (!DisableL2Cache() && !L1Only) {
+-      // Do ful map
+-      auto FullAddress = Address;
+-      Address = Address & (VirtualMemSize - 1);
+-
+-      uint64_t PageOffset = Address & (0x0FFF);
+-      Address >>= 12;
+-
+-      uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
+-      uint64_t LocalPagePointer = Pointers[Address];
+-      if (!LocalPagePointer) {
+-        // We don't have a page pointer for this address
+-        // Allocate one now if we can
+-        uintptr_t NewPageBacking = AllocateBackingForPage();
+-        if (!NewPageBacking) [[unlikely]] {
+-          // Couldn't allocate, clear L2 and retry
+-          ClearL2CacheAndRetry(FullAddress, Entry, lk);
+-          return;
+-        }
+-        Pointers[Address] = NewPageBacking;
+-        LocalPagePointer = NewPageBacking;
+-      }
+-
+-      // Add the new pointer to the page block
+-      auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+-
+-      // This silently replaces existing mappings
+-      BlockPointers[PageOffset].GuestCode = FullAddress;
+-      BlockPointers[PageOffset].HostCode = Entry.HostCode;
++    if (!DisableL2Cache() && !L1Only) [[unlikely]] {
++      CacheL2MappingSlow(Address, Entry, lk);
+     }
+   }
+ 
+@@ -536,6 +558,18 @@ private:
+     return PageMemory + NewBase;
+   }
+ 
++  struct KnownBlockEntry {
++    uint64_t GuestCode;
++    uintptr_t HostCode;
++  };
++  constexpr static size_t KNOWN_CACHED_BLOCKS_ENTRIES = 256; // Must be a power of 2
++  KnownBlockEntry KnownCachedBlocks[KNOWN_CACHED_BLOCKS_ENTRIES] {};
++
++  static size_t KnownBlockIndex(uint64_t Address) {
++    const uint64_t Mixed = (Address ^ (Address >> 32)) * 0x9E3779B97F4A7C15ULL;
++    return static_cast<size_t>(Mixed >> 56);
++  }
++
+   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
+   fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+ 
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index 6e5a8ac..5093cee 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -302,3 +302,56 @@ TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit t
+   CTX.reset();
+   FEXCore::Config::Shutdown();
+ }
++
++TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - KnownCachedBlocks filter preserves invalidation across re-adds and clears") {
++  constexpr uint64_t GuestAddr = 0x10020ULL;
++  constexpr uintptr_t HostAddr1 = 0x11110000ULL;
++  constexpr uintptr_t HostAddr2 = 0x22220000ULL;
++  constexpr uint64_t CollidingAddr = GuestAddr + (1ULL << 20);
++  const std::array<uint64_t, 1> Pages1 {0x10000ULL};
++  const std::array<uint64_t, 2> Pages2 {0x10000ULL, 0x11000ULL};
++  const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
++
++  Cache()->AddBlockMapping(Thread, GuestAddr, Pages1, reinterpret_cast<void*>(HostAddr1));
++
++  // (a) Evict from L1, re-fetch from L2/L3 so KnownCachedBlocks hits, then verify InvalidateCacheRange still invalidates.
++  Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
++  REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr1));
++  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
++  CHECK(HasL1Entry(GuestAddr, HostAddr1));
++  CHECK(Cache()->InvalidateCacheRange(0x10000ULL, 0x1000ULL));
++  CHECK_FALSE(HasL1Entry(GuestAddr));
++  CHECK_FALSE(HasL2Entry(GuestAddr));
++  CHECK_FALSE(Cache()->InvalidateCacheRange(0x10000ULL, 0x1000ULL));
++
++  // Re-fetch populates KnownCachedBlocks for {GuestAddr, HostAddr1} again.
++  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
++  REQUIRE(HasL1Entry(GuestAddr, HostAddr1));
++
++  // (b1) Re-add with unchanged HostAddr1 spanning an extra page: exercises AddBlockMapping's explicit Known reset.
++  Cache()->AddBlockMapping(Thread, GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr1));
++  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
++  CHECK_FALSE(HasL1Entry(GuestAddr));
++  CHECK_FALSE(HasL2Entry(GuestAddr));
++
++  // (b2) Populate KnownCachedBlocks for {GuestAddr, HostAddr1} then replace with new HostAddr2 spanning Pages2.
++  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr1);
++  Cache()->AddBlockMapping(Thread, GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2));
++  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
++  CHECK_FALSE(HasL1Entry(GuestAddr));
++  CHECK_FALSE(HasL2Entry(GuestAddr));
++
++  // (c) Repopulate KnownCachedBlocks before ClearThreadLocalCaches so the memset clear is non-vacuously tested.
++  REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
++  REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
++  {
++    auto lk = Cache()->AcquireWriteLock();
++    Cache()->ClearThreadLocalCaches(lk);
++  }
++  REQUIRE_FALSE(HasL1Entry(GuestAddr));
++  CHECK(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
++  CHECK(HasL1Entry(GuestAddr, HostAddr2));
++  CHECK(Cache()->InvalidateCacheRange(0x11000ULL, 0x1000ULL));
++  CHECK_FALSE(HasL1Entry(GuestAddr));
++  CHECK_FALSE(HasL2Entry(GuestAddr));
++}

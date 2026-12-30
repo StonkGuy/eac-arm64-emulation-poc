@@ -1,0 +1,1097 @@
+From 58a962a42d879b9e65f64a23edf473f5d8e4e3c0 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:17:12 +0100
+Subject: [PATCH] FEXCore/LinuxSyscalls: optimize Vector shuffles, KillMove,
+ epoll, path checks, FaultSafeUserMemAccess, and SUD
+
+- Vector: delegate same-source i32Bit SHUFOpImpl to Single128Bit4ByteVectorShuffle, return LHS for i64Bit identity (LaneShuffle & 0b11) == 0b10, and truncate 128-bit identity results via _VMov in VSHUFOp/VPERMILImmOp.
+- LinuxSyscalls/Memory: remove dead TrackMadvise and its empty VMATracking.Mutex lock acquisition.
+- RegisterAllocationPass: fix duplicate OP_AND typo -> OP_ADD in KillMove and add safe 32-bit GPR ops.
+- x64/EPoll: use a 128-entry stack buffer before heap fallback and skip VerifyIsWritable/copy when Result == 0.
+- FDUtils/EmulatedFiles/FileManagement: stack-format /proc/self/fd/{} in get_fdpath, early-exit non-/proc|/sys in EmulatedFDManager::Open, skip O_DIRECTORY in ReplaceEmuFd, and guard /proc/ before snprintf in self-exe checks.
+- FaultSafeUserMemAccess: upgrade CopyFromUser/CopyToUser to 8-byte word loops + 1-byte tail with Begin..End range checks.
+- Syscalls: hoist Thread, drop [[unlikely]], and inline the SUD fast-path range check.
+- DiskCache/Tests: bump FormatVersion to Rev 6 (34347) and add APITests + InstructionCountCI coverage.
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |   3 +-
+ .../Core/OpcodeDispatcher/Vector.cpp          |  27 +-
+ .../IR/Passes/RegisterAllocationPass.cpp      |  26 +-
+ FEXCore/unittests/APITests/DiskCache.cpp      |   2 +-
+ .../unittests/APITests/KillMoveAndShuffle.cpp | 345 ++++++++++++++++++
+ Source/Common/FDUtils.h                       |   6 +-
+ .../EmulatedFiles/EmulatedFiles.cpp           |   8 +-
+ .../LinuxSyscalls/FaultSafeUserMemAccess.cpp  |  66 +++-
+ .../LinuxSyscalls/FileManagement.cpp          |  69 ++--
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.cpp |  15 +-
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.h   |   1 -
+ .../LinuxSyscalls/Syscalls/Memory.cpp         |   4 -
+ .../LinuxSyscalls/SyscallsSMCTracking.cpp     |   8 -
+ .../LinuxSyscalls/x64/EPoll.cpp               |  68 ++--
+ .../InstructionCountCI/FEXOpt/MultiInst.json  |  49 +++
+ unittests/InstructionCountCI/Secondary.json   |  10 +
+ unittests/InstructionCountCI/VEX_map1.json    |  14 +
+ unittests/InstructionCountCI/VEX_map3.json    |   7 +
+ 18 files changed, 601 insertions(+), 127 deletions(-)
+ create mode 100644 FEXCore/unittests/APITests/KillMoveAndShuffle.cpp
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index d6646a5..a7e05c3 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -336,7 +336,8 @@ namespace DiskCache {
+   // Revision 3: expand DeadFlagCalculationElimination::FoldBranch and fix SVE256 VExtractToGPR upper-lane extraction.
+   // Revision 4: classify OP_TESTZ, expand FoldBranch (UGT/ULE, cfinv peel, zero-extended <32b), L1 hash, and RSB pairing.
+   // Revision 5: emit inner-shareable dmb ish* barriers for x86 fences.
+-  static constexpr uint16_t FormatVersion = 0x8000 | (5 << 8) | 43;
++  // Revision 6: optimize SHUFOpImpl same-source shuffles + SVE256 128-bit identity truncation and expand 32-bit KillMove ops.
++  static constexpr uint16_t FormatVersion = 0x8000 | (6 << 8) | 43;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index 08b53ef..8c813ca 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -1796,10 +1796,18 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
+   const uint8_t ShiftAmount = std::popcount(SelectionMask);
+ 
+   const auto SingleLane = [&](Ref LHS, Ref RHS, uint32_t LaneShuffle) -> Ref {
+-    if (LHS == RHS && LaneShuffle == 0) {
+-      // TODO: We can optimize significantly more shuffles when we know the sources match.
+-      // Special case broadcast element 0.
+-      return _VDupElement(DstSize, ElementSize, LHS, LaneShuffle & SelectionMask);
++    if (LHS == RHS) {
++      if (ElementSize == OpSize::i32Bit) {
++        return Single128Bit4ByteVectorShuffle(LHS, LaneShuffle);
++      }
++      if (ElementSize == OpSize::i64Bit && (LaneShuffle & 0b11) == 0b10) {
++        return LHS;
++      }
++      if (LaneShuffle == 0) {
++        // TODO: We can optimize significantly more shuffles when we know the sources match.
++        // Special case broadcast element 0.
++        return _VDupElement(DstSize, ElementSize, LHS, LaneShuffle & SelectionMask);
++      }
+     }
+     if (ElementSize == OpSize::i32Bit) {
+       // We can shuffle optimally in a lot of cases.
+@@ -1998,6 +2006,11 @@ void OpDispatchBuilder::VSHUFOp(OpcodeArgs, IR::OpSize ElementSize) {
+   uint8_t Shuffle = Op->Src[2].Literal();
+ 
+   Ref Result = SHUFOpImpl(OpSizeFromDst(Op), ElementSize, Src1Node, Src2Node, Shuffle);
++  if (OpSizeFromDst(Op) == OpSize::i128Bit && Result == Src1Node) {
++    // Necessary in the event of an identity shuffle, since the register
++    // remains untouched in this case, and we need to zero-extend / truncate.
++    Result = _VMov(OpSize::i128Bit, Result);
++  }
+   StoreResultFPR(Op, Result);
+ }
+ 
+@@ -5405,6 +5418,12 @@ void OpDispatchBuilder::VPERMILImmOp(OpcodeArgs, IR::OpSize ElementSize) {
+     }
+   }
+ 
++  if (!Is256Bit && Result == Src) {
++    // Necessary in the event of an identity shuffle, since the register
++    // remains untouched in this case, and we need to zero-extend / truncate.
++    Result = _VMov(OpSize::i128Bit, Result);
++  }
++
+   StoreResultFPR(Op, Result);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+index d4a4b44..e8e34aa 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -460,7 +460,31 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
+       IROp->Size = OpSize::i32Bit;
+       return true;
+     } else if (IROp->Size == OpSize::i32Bit) {
+-      return Op == OP_OR || Op == OP_XOR || Op == OP_AND || Op == OP_SUB || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR;
++      switch (Op) {
++      case OP_ADD:
++      case OP_ADDWITHFLAGS:
++      case OP_SUB:
++      case OP_SUBWITHFLAGS:
++      case OP_ANDWITHFLAGS:
++      case OP_ANDN:
++      case OP_OR:
++      case OP_XOR:
++      case OP_LSHL:
++      case OP_LSHR:
++      case OP_ASHR:
++      case OP_ROR:
++      case OP_MUL:
++      case OP_UMUL:
++      case OP_NEG:
++      case OP_NOT:
++      case OP_ADDSHIFT:
++      case OP_SUBSHIFT:
++      case OP_ANDSHIFT:
++      case OP_XORSHIFT:
++      case OP_ORLSHL:
++      case OP_ORLSHR: return true;
++      default: return false;
++      }
+     }
+   }
+ 
+diff --git a/FEXCore/unittests/APITests/DiskCache.cpp b/FEXCore/unittests/APITests/DiskCache.cpp
+index fb5acf4..f19047e 100644
+--- a/FEXCore/unittests/APITests/DiskCache.cpp
++++ b/FEXCore/unittests/APITests/DiskCache.cpp
+@@ -239,7 +239,7 @@ void ConfigureThreadHandlers() {
+ } // namespace
+ 
+ TEST_CASE("DiskCache - FormatVersion unchanged") {
+-  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (5U << 8) | 43U));
++  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (6U << 8) | 43U));
+ }
+ 
+ TEST_CASE("SyscallHandler - Default QueryExecutableRangeAndFileSection delegates cleanly") {
+diff --git a/FEXCore/unittests/APITests/KillMoveAndShuffle.cpp b/FEXCore/unittests/APITests/KillMoveAndShuffle.cpp
+new file mode 100644
+index 0000000..84e3da2
+--- /dev/null
++++ b/FEXCore/unittests/APITests/KillMoveAndShuffle.cpp
+@@ -0,0 +1,345 @@
++// SPDX-License-Identifier: MIT
++#include <catch2/catch_test_macros.hpp>
++
++#include "Interface/Context/Context.h"
++#include "Interface/Core/CPUBackend.h"
++#include "Interface/Core/Frontend.h"
++#include "Interface/Core/JIT/DebugData.h"
++#include "Interface/Core/OpcodeDispatcher.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/IR/IR.h>
++#include <FEXCore/Utils/TypeDefines.h>
++#include <FEXCore/fextl/memory.h>
++#include <FEXCore/fextl/string.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <aarch64/disasm-aarch64.h>
++#include <aarch64/instructions-aarch64.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <span>
++#include <string_view>
++
++namespace {
++class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
++public:
++  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
++
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return {0, UINT64_MAX, true};
++  }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return std::nullopt;
++  }
++};
++
++struct IRBufferGuard {
++  explicit IRBufferGuard(FEXCore::IR::IREmitter* Emit_)
++    : Emit(Emit_) {
++    Emit->ReownOrClaimBuffer();
++  }
++  ~IRBufferGuard() {
++    Emit->DelayedDisownBuffer();
++  }
++  FEXCore::IR::IREmitter* Emit;
++};
++
++void SetupThreadCS(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::CPUState::gdt_segment* GDT) {
++  auto* Frame = Thread->CurrentFrame;
++  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
++  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
++  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
++  auto* CS = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
++  FEXCore::Core::CPUState::SetGDTBase(CS, 0);
++  FEXCore::Core::CPUState::SetGDTLimit(CS, 0xF'FFFFU);
++  Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CS);
++  CS->L = 1;
++  CS->D = 0;
++}
++
++fextl::vector<fextl::string> DisassembleBody(const FEXCore::CPU::CPUBackend::CompiledCode& Code,
++                                             const FEXCore::Core::DebugData& Debug) {
++  REQUIRE(Code.BlockBegin != nullptr);
++  REQUIRE(!Debug.Subblocks.empty());
++  const auto& Sub = Debug.Subblocks[0];
++  REQUIRE(Sub.HostCodeSize % 4 == 0);
++
++  char Buf[512];
++  vixl::aarch64::Disassembler Disasm(Buf, sizeof(Buf));
++  vixl::aarch64::Decoder Decoder;
++  Decoder.AppendVisitor(&Disasm);
++
++  fextl::vector<fextl::string> Lines;
++  const auto* Begin = reinterpret_cast<const vixl::aarch64::Instruction*>(Code.BlockBegin + Sub.HostCodeOffset);
++  const auto* End = reinterpret_cast<const vixl::aarch64::Instruction*>(Code.BlockBegin + Sub.HostCodeOffset + Sub.HostCodeSize);
++  for (const auto* Inst = Begin; Inst < End; Inst += 4) {
++    Decoder.Decode(Inst);
++    std::string_view Line(Disasm.GetOutput());
++    if (Line.starts_with("udf #0x420f")) {
++      break;
++    }
++    Lines.emplace_back(Line);
++  }
++  return Lines;
++}
++
++bool ContainsDisasmLine(const fextl::vector<fextl::string>& Lines, std::string_view Substr) {
++  return std::any_of(Lines.begin(), Lines.end(), [&](const fextl::string& Line) {
++    return std::string_view(Line).find(Substr) != std::string_view::npos;
++  });
++}
++
++bool BlockContainsOp(FEXCore::IR::IRListView View, FEXCore::IR::Ref Block, FEXCore::IR::IROps Op) {
++  for (auto [_, Header] : View.GetCode(Block)) {
++    if (Header->Op == Op) {
++      return true;
++    }
++  }
++  return false;
++}
++
++struct CodegenTestFixture {
++  explicit CodegenTestFixture(bool EnableSVE256) {
++    FEXCore::Config::Initialize();
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "1");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS, "0");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED, "0");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED, "0");
++
++    FEXCore::HostFeatures Features {};
++    Features.DCacheLineLog2 = 4;
++    Features.IsInstCountCI = 1;
++    Features.ProcessFeatures.Is64BitMode = 1;
++    Features.ProcessFeatures.SupportsAVX = EnableSVE256 ? 1 : 0;
++    Features.ProcessFeatures.SupportsSVE128 = EnableSVE256 ? 1 : 0;
++    Features.ProcessFeatures.SupportsSVE256 = EnableSVE256 ? 1 : 0;
++    Features.SupportsFlagM = 1;
++    Features.SupportsFlagM2 = 1;
++
++    CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    CTX->SetSignalDelegator(&SignalDelegator);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++
++    Thread = CTX->CreateThread(nullptr);
++    REQUIRE(Thread != nullptr);
++    SetupThreadCS(Thread, GDT);
++  }
++
++  ~CodegenTestFixture() {
++    if (Thread) {
++      CTX->DestroyThread(Thread);
++    }
++    CTX.reset();
++    FEXCore::Config::Shutdown();
++  }
++
++  fextl::vector<fextl::string> CompileX86SingleInst(std::span<const uint8_t> InstBytes) {
++    std::array<uint8_t, 32> CodeBuf {};
++    CodeBuf.fill(0x90);
++    REQUIRE(InstBytes.size() <= CodeBuf.size());
++    std::memcpy(CodeBuf.data(), InstBytes.data(), InstBytes.size());
++
++    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf.data());
++    auto* CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
++    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
++    auto Compiled = CTXImpl->CompileCode(Thread, GuestRIP, 1);
++    REQUIRE(Compiled.DebugData != nullptr);
++    return DisassembleBody(Compiled.CompiledCode, *Compiled.DebugData);
++  }
++
++  FEXCore::SignalDelegator SignalDelegator {};
++  TestSyscallHandler SyscallHandler {};
++  fextl::unique_ptr<FEXCore::Context::Context> CTX;
++  FEXCore::Core::InternalThreadState* Thread {};
++  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
++};
++
++constexpr uint64_t kTestEntryRIP = 0x10000ULL;
++} // namespace
++
++TEST_CASE("KillMove - Safe 32-bit GPR ops eliminate Bfe moves") {
++  CodegenTestFixture Fixture(false);
++  FEXCore::IR::IREmitter* Emit = Fixture.Thread->OpDispatcher.get();
++
++  auto RunKillMoveCase = [&](auto&& BuildOp, bool IsBinary, bool ConsumesFlags) {
++    IRBufferGuard Guard(Emit);
++    auto IRHeader = Emit->_IRHeader(Emit->Invalid(), kTestEntryRIP, 0, 1, 0, 0);
++    auto EntryBlock = Emit->CreateCodeNode(true, 0);
++    IRHeader.first->Blocks = Emit->WrapNode(EntryBlock);
++    Emit->SetCurrentCodeBlock(EntryBlock);
++
++    auto Src1 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
++    auto Src2 = IsBinary ? Emit->_LoadRegister(2, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit) : Emit->Invalid();
++    auto Mov = Emit->_Bfe(FEXCore::IR::OpSize::i64Bit, 32, 0, Src1);
++    auto StoreMov = Emit->_StoreRegister(Mov, FEXCore::IR::OpSize::i64Bit);
++    StoreMov.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 0).Raw;
++
++    auto Val1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
++    auto Res = BuildOp(Val1, Src2);
++    auto StoreRes = Emit->_StoreRegister(Res, FEXCore::IR::OpSize::i64Bit);
++    StoreRes.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 0).Raw;
++
++    if (ConsumesFlags) {
++      auto FlagSel = Emit->_NZCVSelect01(FEXCore::IR::CondClass::EQ);
++      auto StoreFlags = Emit->_StoreRegister(FlagSel, FEXCore::IR::OpSize::i64Bit);
++      StoreFlags.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 3).Raw;
++    }
++
++    Emit->_ExitFunction(FEXCore::IR::OpSize::i64Bit, Emit->_InlineConstant(kTestEntryRIP + 1), FEXCore::IR::BranchHint::None,
++                        Emit->Invalid(), Emit->Invalid());
++
++    Fixture.Thread->PassManager->Run(Emit);
++    auto View = Emit->ViewIR();
++    const bool HasBfe = BlockContainsOp(View, EntryBlock, FEXCore::IR::OP_BFE);
++
++    FEXCore::Core::DebugData DebugData {};
++    auto Compiled = Fixture.Thread->CPUBackend->EmitJITCode(kTestEntryRIP, 1, true, &View, &DebugData, false);
++    return std::pair {HasBfe, DisassembleBody(Compiled, DebugData)};
++  };
++
++  struct Case {
++    std::string_view Name;
++    std::string_view ExpectedAsm;
++    bool IsBinary;
++    bool ConsumesFlags;
++    FEXCore::IR::Ref (*Build)(FEXCore::IR::IREmitter*, FEXCore::IR::Ref, FEXCore::IR::Ref);
++  };
++
++  const std::array<Case, 23> SafeCases {{
++    {"OP_ADD", "add w", true, false, [](auto* E, auto A, auto B) { return E->_Add(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_ADDWITHFLAGS", "adds w", true, true, [](auto* E, auto A, auto B) { return E->_AddWithFlags(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_SUB", "sub w", true, false, [](auto* E, auto A, auto B) { return E->_Sub(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_SUBWITHFLAGS", "subs w", true, true, [](auto* E, auto A, auto B) { return E->_SubWithFlags(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_AND (i64 -> i32)", "and w", true, false, [](auto* E, auto A, auto B) { return E->_And(FEXCore::IR::OpSize::i64Bit, A, B).Node; }},
++    {"OP_ANDWITHFLAGS", "ands w", true, true, [](auto* E, auto A, auto B) { return E->_AndWithFlags(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_ANDN", "bic w", true, false, [](auto* E, auto A, auto B) { return E->_Andn(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_OR", "orr w", true, false, [](auto* E, auto A, auto B) { return E->_Or(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_XOR", "eor w", true, false, [](auto* E, auto A, auto B) { return E->_Xor(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_LSHL", "lsl w", true, false, [](auto* E, auto A, auto B) { return E->_Lshl(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_LSHR", "lsr w", true, false, [](auto* E, auto A, auto B) { return E->_Lshr(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_ASHR", "asr w", true, false, [](auto* E, auto A, auto B) { return E->_Ashr(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_ROR", "ror w", true, false, [](auto* E, auto A, auto B) { return E->_Ror(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_MUL", "mul w", true, false, [](auto* E, auto A, auto B) { return E->_Mul(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_UMUL", "mul w", true, false, [](auto* E, auto A, auto B) { return E->_UMul(FEXCore::IR::OpSize::i32Bit, A, B).Node; }},
++    {"OP_NEG", "neg w", false, false, [](auto* E, auto A, auto) { return E->_Neg(FEXCore::IR::OpSize::i32Bit, A).Node; }},
++    {"OP_NOT", "mvn w", false, false, [](auto* E, auto A, auto) { return E->_Not(FEXCore::IR::OpSize::i32Bit, A).Node; }},
++    {"OP_ADDSHIFT", "add w", true, false,
++     [](auto* E, auto A, auto B) { return E->_AddShift(FEXCore::IR::OpSize::i32Bit, A, B, FEXCore::IR::ShiftType::LSL, 2).Node; }},
++    {"OP_SUBSHIFT", "sub w", true, false,
++     [](auto* E, auto A, auto B) { return E->_SubShift(FEXCore::IR::OpSize::i32Bit, A, B, FEXCore::IR::ShiftType::LSL, 2).Node; }},
++    {"OP_ANDSHIFT", "and w", true, false,
++     [](auto* E, auto A, auto B) { return E->_AndShift(FEXCore::IR::OpSize::i32Bit, A, B, FEXCore::IR::ShiftType::LSL, 2).Node; }},
++    {"OP_XORSHIFT", "eor w", true, false,
++     [](auto* E, auto A, auto B) { return E->_XorShift(FEXCore::IR::OpSize::i32Bit, A, B, FEXCore::IR::ShiftType::LSL, 2).Node; }},
++    {"OP_ORLSHL", "orr w", true, false, [](auto* E, auto A, auto B) { return E->_Orlshl(FEXCore::IR::OpSize::i32Bit, A, B, 2).Node; }},
++    {"OP_ORLSHR", "orr w", true, false, [](auto* E, auto A, auto B) { return E->_Orlshr(FEXCore::IR::OpSize::i32Bit, A, B, 2).Node; }},
++  }};
++
++  for (const auto& C : SafeCases) {
++    INFO("Case: " << C.Name);
++    auto [HasBfe, Lines] = RunKillMoveCase([&](auto A, auto B) { return C.Build(Emit, A, B); }, C.IsBinary, C.ConsumesFlags);
++    CHECK_FALSE(HasBfe);
++    CHECK_FALSE(ContainsDisasmLine(Lines, "mov w"));
++    CHECK(ContainsDisasmLine(Lines, C.ExpectedAsm));
++  }
++
++  // Negative guard: 64-bit OP_ADD depends on upper 32 bits being zeroed and must keep OP_BFE.
++  {
++    auto [HasBfe, Lines] = RunKillMoveCase(
++      [&](auto A, auto B) { return Emit->_Add(FEXCore::IR::OpSize::i64Bit, A, B).Node; }, true, false);
++    CHECK(HasBfe);
++    CHECK(ContainsDisasmLine(Lines, "mov w"));
++    CHECK(ContainsDisasmLine(Lines, "add x"));
++  }
++}
++
++TEST_CASE("SHUFOpImpl - Same-source shuffles and SVE256 128-bit identity truncation") {
++  // shufps xmm0, xmm0, 0x1b (reverse 4x32)
++  constexpr std::array<uint8_t, 4> ShufpsRev {0x0F, 0xC6, 0xC0, 0x1B};
++  // shufps xmm0, xmm0, 0xe4 (identity)
++  constexpr std::array<uint8_t, 4> ShufpsId {0x0F, 0xC6, 0xC0, 0xE4};
++  // vshufps xmm0, xmm1, xmm1, 0xe4
++  constexpr std::array<uint8_t, 5> VShufpsDiffId {0xC5, 0xF0, 0xC6, 0xC1, 0xE4};
++  // vshufps xmm0, xmm0, xmm0, 0xe4
++  constexpr std::array<uint8_t, 5> VShufpsSameId {0xC5, 0xF8, 0xC6, 0xC0, 0xE4};
++  // vshufpd xmm0, xmm1, xmm1, 0b10
++  constexpr std::array<uint8_t, 5> VShufpdDiffId {0xC5, 0xF1, 0xC6, 0xC1, 0x02};
++  // vpermilps xmm0, xmm1, 0xe4
++  constexpr std::array<uint8_t, 6> VPermilpsId {0xC4, 0xE3, 0x79, 0x04, 0xC1, 0xE4};
++  // vpermilpd xmm0, xmm1, 0b10
++  constexpr std::array<uint8_t, 6> VPermilpdId {0xC4, 0xE3, 0x79, 0x05, 0xC1, 0x02};
++  // vpermilpd ymm0, ymm1, 0b1010
++  constexpr std::array<uint8_t, 6> VPermilpd256Id {0xC4, 0xE3, 0x7D, 0x05, 0xC1, 0x0A};
++
++  SECTION("AdvSIMD (no SVE256)") {
++    CodegenTestFixture Fixture(false);
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(ShufpsRev);
++      CHECK(Lines.size() == 2);
++      CHECK(ContainsDisasmLine(Lines, "rev64 v16.4s, v16.4s"));
++      CHECK(ContainsDisasmLine(Lines, "ext v16.16b, v16.16b, v16.16b, #8"));
++      CHECK_FALSE(ContainsDisasmLine(Lines, "tbl "));
++    }
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(ShufpsId);
++      CHECK(Lines.empty());
++    }
++  }
++
++  SECTION("SVE256") {
++    CodegenTestFixture Fixture(true);
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(ShufpsRev);
++      CHECK(ContainsDisasmLine(Lines, "rev64 "));
++      CHECK(ContainsDisasmLine(Lines, "ext "));
++      CHECK_FALSE(ContainsDisasmLine(Lines, "tbl "));
++    }
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(VShufpsDiffId);
++      REQUIRE(Lines.size() == 1);
++      CHECK(Lines[0] == "mov v16.16b, v17.16b");
++    }
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(VShufpsSameId);
++      REQUIRE(Lines.size() == 1);
++      CHECK(Lines[0] == "mov v16.16b, v16.16b");
++    }
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(VShufpdDiffId);
++      REQUIRE(Lines.size() == 1);
++      CHECK(Lines[0] == "mov v16.16b, v17.16b");
++    }
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(VPermilpsId);
++      REQUIRE(Lines.size() == 1);
++      CHECK(Lines[0] == "mov v16.16b, v17.16b");
++    }
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(VPermilpdId);
++      REQUIRE(Lines.size() == 1);
++      CHECK(Lines[0] == "mov v16.16b, v17.16b");
++    }
++    {
++      const auto Lines = Fixture.CompileX86SingleInst(VPermilpd256Id);
++      CHECK_FALSE(ContainsDisasmLine(Lines, "mov v"));
++      CHECK(ContainsDisasmLine(Lines, "mov z16.b, p0/m, z"));
++    }
++  }
++}
+diff --git a/Source/Common/FDUtils.h b/Source/Common/FDUtils.h
+index f4e1d6b..c785de8 100644
+--- a/Source/Common/FDUtils.h
++++ b/Source/Common/FDUtils.h
+@@ -11,8 +11,10 @@ namespace FEX {
+ 
+ [[nodiscard]]
+ inline int get_fdpath(int fd, char* SymlinkPath) {
+-  auto Path = fextl::fmt::format("/proc/self/fd/{}", fd);
+-  return readlinkat(AT_FDCWD, Path.c_str(), SymlinkPath, PATH_MAX);
++  char Path[32];
++  auto Res = ::fmt::format_to_n(Path, sizeof(Path) - 1, "/proc/self/fd/{}", fd);
++  *Res.out = '\0';
++  return readlinkat(AT_FDCWD, Path, SymlinkPath, PATH_MAX);
+ }
+ 
+ } // namespace FEX
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/EmulatedFiles/EmulatedFiles.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/EmulatedFiles/EmulatedFiles.cpp
+index 1004376..50e97c1 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/EmulatedFiles/EmulatedFiles.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/EmulatedFiles/EmulatedFiles.cpp
+@@ -629,13 +629,13 @@ static bool IsProcMapsPath(const char* Path) {
+ }
+ 
+ int32_t EmulatedFDManager::Open(const char* pathname, int flags, uint32_t mode) {
+-  auto Creator = FDReadCreators.end();
+-  if (pathname) {
+-    Creator = FDReadCreators.find(pathname);
++  if (!pathname || (strncmp(pathname, "/proc/", 6) != 0 && strncmp(pathname, "/sys/", 5) != 0)) {
++    return -1;
+   }
+ 
++  auto Creator = FDReadCreators.find(pathname);
+   if (Creator == FDReadCreators.end()) {
+-    if (pathname && IsProcMapsPath(pathname)) {
++    if (IsProcMapsPath(pathname)) {
+       return ProcMaps(CTX, AT_FDCWD, pathname, flags, mode);
+     }
+     return -1;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FaultSafeUserMemAccess.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FaultSafeUserMemAccess.cpp
+index 940264d..4fa77ee 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FaultSafeUserMemAccess.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FaultSafeUserMemAccess.cpp
+@@ -7,17 +7,30 @@ namespace FEX::HLE::FaultSafeUserMemAccess {
+ #ifdef ARCHITECTURE_arm64
+ __attribute__((naked)) size_t CopyFromUser(void* Dest, const void* Src, size_t Size) {
+   __asm volatile(R"(
+-  // Early exit if a memcpy of size zero.
+-  cbz x2, 2f;
++  .globl CopyFromUser_Begin
++  CopyFromUser_Begin:
++    cmp x2, 8;
++    b.lo 2f;
+ 
+   1:
+-  .globl CopyFromUser_FaultInst
+-  CopyFromUser_FaultInst:
+-    ldrb w3, [x1], 1; // <- This line can fault.
++    ldr x3, [x1], 8; // <- Can fault.
++    str x3, [x0], 8;
++    sub x2, x2, 8;
++    cmp x2, 8;
++    b.hs 1b;
++
++  2:
++    cbz x2, 4f;
++
++  3:
++    ldrb w3, [x1], 1; // <- Can fault.
+     strb w3, [x0], 1;
+     sub x2, x2, 1;
+-    cbnz x2, 1b;
+-2:
++    cbnz x2, 3b;
++
++  .globl CopyFromUser_End
++  CopyFromUser_End:
++  4:
+     mov x0, 0;
+     ret;
+   )" ::
+@@ -26,17 +39,30 @@ __attribute__((naked)) size_t CopyFromUser(void* Dest, const void* Src, size_t S
+ 
+ __attribute__((naked)) size_t CopyToUser(void* Dest, const void* Src, size_t Size) {
+   __asm volatile(R"(
+-  // Early exit if a memcpy of size zero.
+-  cbz x2, 2f;
++  .globl CopyToUser_Begin
++  CopyToUser_Begin:
++    cmp x2, 8;
++    b.lo 2f;
+ 
+   1:
++    ldr x3, [x1], 8;
++    str x3, [x0], 8; // <- Can fault.
++    sub x2, x2, 8;
++    cmp x2, 8;
++    b.hs 1b;
++
++  2:
++    cbz x2, 4f;
++
++  3:
+     ldrb w3, [x1], 1;
+-  .globl CopyToUser_FaultInst
+-  CopyToUser_FaultInst:
+-    strb w3, [x0], 1; // <- This line can fault.
++    strb w3, [x0], 1; // <- Can fault.
+     sub x2, x2, 1;
+-    cbnz x2, 1b;
+-2:
++    cbnz x2, 3b;
++
++  .globl CopyToUser_End
++  CopyToUser_End:
++  4:
+     mov x0, 0;
+     ret;
+   )" ::
+@@ -63,11 +89,11 @@ bool IsStringReadable(const char* Src) {
+ extern "C" uint64_t StringReadable_FaultInst;
+ void* const StringReadable_FaultLocation = &StringReadable_FaultInst;
+ 
+-extern "C" uint64_t CopyFromUser_FaultInst;
+-void* const CopyFromUser_FaultLocation = &CopyFromUser_FaultInst;
++extern "C" const uint8_t CopyFromUser_Begin[];
++extern "C" const uint8_t CopyFromUser_End[];
+ 
+-extern "C" uint64_t CopyToUser_FaultInst;
+-void* const CopyToUser_FaultLocation = &CopyToUser_FaultInst;
++extern "C" const uint8_t CopyToUser_Begin[];
++extern "C" const uint8_t CopyToUser_End[];
+ 
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED && defined(ARCHITECTURE_arm64)
+ __attribute__((naked)) static bool VerifyIsReadableImpl(const void* Src, size_t Size) {
+@@ -177,8 +203,8 @@ void* const UserStringReadable_FaultLocation = &UserStringReadable_FaultInst;
+ 
+ bool IsFaultLocation(uint64_t PC) {
+   bool IsMemcpyFault = false;
+-  IsMemcpyFault |= reinterpret_cast<void*>(PC) == CopyToUser_FaultLocation;
+-  IsMemcpyFault |= reinterpret_cast<void*>(PC) == CopyFromUser_FaultLocation;
++  IsMemcpyFault |= PC >= reinterpret_cast<uintptr_t>(CopyToUser_Begin) && PC < reinterpret_cast<uintptr_t>(CopyToUser_End);
++  IsMemcpyFault |= PC >= reinterpret_cast<uintptr_t>(CopyFromUser_Begin) && PC < reinterpret_cast<uintptr_t>(CopyFromUser_End);
+   IsMemcpyFault |= reinterpret_cast<void*>(PC) == StringReadable_FaultLocation;
+   // The frontend reading guest code that another guest thread revoked (FEXCore::Utils::FaultSafeRead).
+   IsMemcpyFault |= FEXCore::Utils::FaultSafeRead::IsFaultLocation(PC);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+index 9a9e6a5..26c5cca 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+@@ -581,6 +581,27 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
+   return EmulatedFDPathResult {RootFSFD, &SubPath[1]};
+ }
+ 
++static bool IsProcSelfExe(const char* Pathname, uint32_t CurrentPID) {
++  if (!Pathname || strncmp(Pathname, "/proc/", 6) != 0) {
++    return false;
++  }
++
++  char PidSelfPath[50];
++  snprintf(PidSelfPath, sizeof(PidSelfPath), "/proc/%i/exe", CurrentPID);
++
++  return strcmp(Pathname, "/proc/self/exe") == 0 || strcmp(Pathname, "/proc/thread-self/exe") == 0 || strcmp(Pathname, PidSelfPath) == 0;
++}
++
++static uint64_t CopyExePathToUser(const fextl::string& App, char* buf, size_t bufsiz) {
++  // Like Linux: copy the link text without a terminator, -EFAULT if the buffer is bad.
++  const size_t Len = std::min(bufsiz, App.size());
++  if (FaultSafeUserMemAccess::CopyToUser(buf, App.c_str(), Len)) {
++    errno = EFAULT;
++    return -1;
++  }
++  return Len;
++}
++
+ ///< Returns true if the pathname is self and symlink flags are set NOFOLLOW.
+ bool FileManager::IsSelfNoFollow(const char* Pathname, int flags) const {
+   const bool Follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+@@ -589,14 +610,7 @@ bool FileManager::IsSelfNoFollow(const char* Pathname, int flags) const {
+     return false;
+   }
+ 
+-  if (!Pathname) {
+-    return false;
+-  }
+-
+-  char PidSelfPath[50];
+-  snprintf(PidSelfPath, sizeof(PidSelfPath), "/proc/%i/exe", CurrentPID);
+-
+-  return strcmp(Pathname, "/proc/self/exe") == 0 || strcmp(Pathname, "/proc/thread-self/exe") == 0 || strcmp(Pathname, PidSelfPath) == 0;
++  return IsProcSelfExe(Pathname, CurrentPID);
+ }
+ 
+ std::optional<std::string_view> FileManager::GetSelf(const char* Pathname) const {
+@@ -604,10 +618,7 @@ std::optional<std::string_view> FileManager::GetSelf(const char* Pathname) const
+     return std::nullopt;
+   }
+ 
+-  char PidSelfPath[50];
+-  snprintf(PidSelfPath, sizeof(PidSelfPath), "/proc/%i/exe", CurrentPID);
+-
+-  if (strcmp(Pathname, "/proc/self/exe") == 0 || strcmp(Pathname, "/proc/thread-self/exe") == 0 || strcmp(Pathname, PidSelfPath) == 0) {
++  if (IsProcSelfExe(Pathname, CurrentPID)) {
+     return Filename();
+   }
+ 
+@@ -634,12 +645,12 @@ static bool ShouldSkipOpenInEmu(int flags) {
+ }
+ 
+ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
+-  char Tmp[PATH_MAX + 1];
+-
+-  if (fd < 0) {
++  if (fd < 0 || (flags & O_DIRECTORY)) {
+     return false;
+   }
+ 
++  char Tmp[PATH_MAX + 1];
++
+   // Get the path of the file we just opened
+   auto PathLength = FEX::get_fdpath(fd, Tmp);
+   if (PathLength == -1) {
+@@ -827,18 +838,8 @@ static std::optional<uint64_t> ReadlinkTraceeExe(const char* Path, char* Buf, si
+ uint64_t FileManager::Readlink(const char* pathname, char* buf, size_t bufsiz) {
+   // calculate the non-self link to exe
+   // Some executables do getpid, stat("/proc/$pid/exe")
+-  char PidSelfPath[50];
+-  snprintf(PidSelfPath, 50, "/proc/%i/exe", CurrentPID);
+-
+-  if (strcmp(pathname, "/proc/self/exe") == 0 || strcmp(pathname, "/proc/thread-self/exe") == 0 || strcmp(pathname, PidSelfPath) == 0) {
+-    // Like Linux: copy the link text without a terminator, -EFAULT if the buffer is bad.
+-    const auto& App = Filename();
+-    const size_t Len = std::min(bufsiz, App.size());
+-    if (FaultSafeUserMemAccess::CopyToUser(buf, App.c_str(), Len)) {
+-      errno = EFAULT;
+-      return -1;
+-    }
+-    return Len;
++  if (IsProcSelfExe(pathname, CurrentPID)) {
++    return CopyExePathToUser(Filename(), buf, bufsiz);
+   }
+ 
+   if (auto Traced = ReadlinkTraceeExe(pathname, buf, bufsiz)) {
+@@ -913,18 +914,8 @@ uint64_t FileManager::Readlinkat(int dirfd, const char* pathname, char* buf, siz
+     }
+   }
+ 
+-  char PidSelfPath[50];
+-  snprintf(PidSelfPath, 50, "/proc/%i/exe", CurrentPID);
+-
+-  if (Path == "/proc/self/exe" || Path == "/proc/thread-self/exe" || Path == PidSelfPath) {
+-    // Like Linux: copy the link text without a terminator, -EFAULT if the buffer is bad.
+-    const auto& App = Filename();
+-    const size_t Len = std::min(bufsiz, App.size());
+-    if (FaultSafeUserMemAccess::CopyToUser(buf, App.c_str(), Len)) {
+-      errno = EFAULT;
+-      return -1;
+-    }
+-    return Len;
++  if (IsProcSelfExe(Path.c_str(), CurrentPID)) {
++    return CopyExePathToUser(Filename(), buf, bufsiz);
+   }
+ 
+   if (!Path.empty() && Path[0] == '/') {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a232530..7caa1f6 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -848,17 +848,18 @@ uint32_t SyscallHandler::CalculateGuestKernelVersion() {
+ 
+ template<bool Is64Bit>
+ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint64_t JITPC) {
+-  auto SetResult = [](FEXCore::Core::CpuStateFrame* Frame, uint64_t Result) {
++  auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
++  auto SetResult = [Thread](uint64_t Result) {
+     const auto Mask = Is64Bit ? ~0ULL : ~0U;
+-    auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+ 
+     Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = Result & Mask;
+   };
+ 
+-  if (FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame)->SyscallUserDispatch.Enabled) [[unlikely]] {
++  const auto& SUD = Thread->SyscallUserDispatch;
++  if (SUD.Enabled && (Frame->State.rip + 2) - SUD.Offset >= SUD.Length) {
+     const auto Result = SeccompEmulator.ExecuteSyscallUserDispatch(Frame, JITPC, GetArg(Is64Bit, Frame, 0));
+     if (Result.EarlyReturn) {
+-      SetResult(Frame, Result.Result);
++      SetResult(Result.Result);
+       return;
+     }
+   }
+@@ -879,7 +880,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
+     const auto SeccompResult = SeccompEmulator.ExecuteFilter(Frame, JITPC, &Args);
+ 
+     if (SeccompResult.EarlyReturn) {
+-      SetResult(Frame, SeccompResult.Result);
++      SetResult(SeccompResult.Result);
+       return;
+     }
+   }
+@@ -902,7 +903,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
+     if (ReportStops && PtraceEmu::WantsSyscallStops()) {
+       Result = PtraceEmu::SyscallExitStop(Frame, SyscallNum, TraceArgs, Result);
+     }
+-    SetResult(Frame, Result);
++    SetResult(Result);
+     return;
+   }
+ 
+@@ -955,7 +956,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
+       Result = PtraceEmu::SyscallExitStop(Frame, SyscallNum, TraceArgs, Result);
+     }
+   }
+-  SetResult(Frame, Result);
++  SetResult(Result);
+ }
+ 
+ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index 0aad6dd..8a6f2d0 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -276,7 +276,6 @@ public:
+   void FlushDeferredVMAResources(FEXCore::Core::InternalThreadState* Thread,
+                                  fextl::vector<VMATracking::MappedResource>& DeferredDeletions);
+   bool TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
+-  void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
+ 
+   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length) {
+     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Memory.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Memory.cpp
+index 9397c9e..b86ce47 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Memory.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Memory.cpp
+@@ -26,10 +26,6 @@ void RegisterMemory(FEX::HLE::SyscallHandler* Handler) {
+ 
+   REGISTER_SYSCALL_IMPL(madvise, [](FEXCore::Core::CpuStateFrame* Frame, void* addr, size_t length, int32_t advice) -> uint64_t {
+     uint64_t Result = ::madvise(addr, length, advice);
+-
+-    if (Result != -1) {
+-      FEX::HLE::_SyscallHandler->TrackMadvise(Frame->Thread, (uintptr_t)addr, length, advice);
+-    }
+     SYSCALL_ERRNO();
+   });
+ }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index e54e7bd..3883d24 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -1249,12 +1249,4 @@ VMATracking::SHMDeleteResult SyscallHandler::TrackShmdt(FEXCore::Core::InternalT
+                                      &DeferredDeletions);
+ }
+ 
+-void SyscallHandler::TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice) {
+-  Size = FEXCore::AlignUp(Size, FEXCore::Utils::FEX_PAGE_SIZE);
+-  {
+-    auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
+-    // TODO
+-  }
+-}
+-
+ } // namespace FEX::HLE
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/EPoll.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/EPoll.cpp
+index 84c6129..67427e4 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/EPoll.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/EPoll.cpp
+@@ -14,7 +14,6 @@ $end_info$
+ 
+ #include <FEXCore/fextl/vector.h>
+ 
+-#include <algorithm>
+ #include <errno.h>
+ #include <cstdint>
+ #include <stddef.h>
+@@ -28,19 +27,36 @@ struct CpuStateFrame;
+ }
+ 
+ namespace FEX::HLE::x64 {
++namespace {
++template<typename Fn>
++uint64_t EpollWaitImpl(FEX::HLE::epoll_event_x86* events, int maxevents, Fn&& SyscallFn) {
++  constexpr int StackCount = 128;
++  struct epoll_event StackEvents[StackCount];
++  fextl::vector<struct epoll_event> HeapEvents;
++  struct epoll_event* Events = StackEvents;
++  if (maxevents > StackCount) {
++    HeapEvents.resize(maxevents);
++    Events = HeapEvents.data();
++  }
++
++  uint64_t Result = SyscallFn(Events);
++
++  if (Result != -1 && Result != 0) {
++    FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
++    for (size_t i = 0; i < Result; ++i) {
++      events[i] = Events[i];
++    }
++  }
++  SYSCALL_ERRNO();
++}
++} // namespace
++
+ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
+   REGISTER_SYSCALL_IMPL_X64(
+     epoll_wait, [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevents, int timeout) -> uint64_t {
+-      fextl::vector<struct epoll_event> Events(std::max(0, maxevents));
+-      uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.data(), maxevents, timeout, nullptr, 8);
+-
+-      if (Result != -1) {
+-        FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
+-        for (size_t i = 0; i < Result; ++i) {
+-          events[i] = Events[i];
+-        }
+-      }
+-      SYSCALL_ERRNO();
++      return EpollWaitImpl(events, maxevents, [&](struct epoll_event* Events) -> uint64_t {
++        return ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events, maxevents, timeout, nullptr, 8);
++      });
+     });
+ 
+   REGISTER_SYSCALL_IMPL_X64(epoll_ctl, [](FEXCore::Core::CpuStateFrame* Frame, int epfd, int op, int fd, FEX::HLE::epoll_event_x86* event) -> uint64_t {
+@@ -65,35 +81,17 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
+   REGISTER_SYSCALL_IMPL_X64(epoll_pwait,
+                             [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevent, int timeout,
+                                const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
+-                              fextl::vector<struct epoll_event> Events(std::max(0, maxevent));
+-
+-                              uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.data(), maxevent, timeout, sigmask, sigsetsize);
+-
+-                              if (Result != -1) {
+-                                FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
+-                                for (size_t i = 0; i < Result; ++i) {
+-                                  events[i] = Events[i];
+-                                }
+-                              }
+-
+-                              SYSCALL_ERRNO();
++                              return EpollWaitImpl(events, maxevent, [&](struct epoll_event* Events) -> uint64_t {
++                                return ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events, maxevent, timeout, sigmask, sigsetsize);
++                              });
+                             });
+ 
+   REGISTER_SYSCALL_IMPL_X64(epoll_pwait2,
+                             [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevent,
+                                timespec* timeout, const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
+-                              fextl::vector<struct epoll_event> Events(std::max(0, maxevent));
+-
+-                              uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.data(), maxevent, timeout, sigmask, sigsetsize);
+-
+-                              if (Result != -1) {
+-                                FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
+-                                for (size_t i = 0; i < Result; ++i) {
+-                                  events[i] = Events[i];
+-                                }
+-                              }
+-
+-                              SYSCALL_ERRNO();
++                              return EpollWaitImpl(events, maxevent, [&](struct epoll_event* Events) -> uint64_t {
++                                return ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events, maxevent, timeout, sigmask, sigsetsize);
++                              });
+                             });
+ }
+ } // namespace FEX::HLE::x64
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst.json b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+index 843055a..1d35653 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+@@ -1767,6 +1767,55 @@
+         "str x26, [x10, #296]",
+         "cfinv"
+       ]
++    },
++    "mov eax, ecx + add eax, edx": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 0,
++      "Comment": [
++        "KillMove eliminates the 32-bit move before 32-bit add with flags"
++      ],
++      "x86Insts": [
++        "mov eax, ecx",
++        "add eax, edx"
++      ],
++      "ExpectedArm64ASM": []
++    },
++    "mov eax, ecx + add eax, edx + add eax, esi": {
++      "x86InstructionCount": 3,
++      "ExpectedInstructionCount": 0,
++      "Comment": [
++        "KillMove eliminates the 32-bit move before 32-bit add (dead flags)"
++      ],
++      "x86Insts": [
++        "mov eax, ecx",
++        "add eax, edx",
++        "add eax, esi"
++      ],
++      "ExpectedArm64ASM": []
++    },
++    "mov eax, ecx + imul eax, edx": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 0,
++      "Comment": [
++        "KillMove eliminates the 32-bit move before 32-bit mul"
++      ],
++      "x86Insts": [
++        "mov eax, ecx",
++        "imul eax, edx"
++      ],
++      "ExpectedArm64ASM": []
++    },
++    "mov eax, ecx + not eax": {
++      "x86InstructionCount": 2,
++      "ExpectedInstructionCount": 0,
++      "Comment": [
++        "KillMove eliminates the 32-bit move before 32-bit not"
++      ],
++      "x86Insts": [
++        "mov eax, ecx",
++        "not eax"
++      ],
++      "ExpectedArm64ASM": []
+     }
+   }
+ }
+diff --git a/unittests/InstructionCountCI/Secondary.json b/unittests/InstructionCountCI/Secondary.json
+index c684b34..1ee3a5f 100644
+--- a/unittests/InstructionCountCI/Secondary.json
++++ b/unittests/InstructionCountCI/Secondary.json
+@@ -3594,6 +3594,16 @@
+         "dup v27.4s, v27.s[0]"
+       ]
+     },
++    "shufps xmm0, xmm0, 0x1b": {
++      "ExpectedInstructionCount": 0,
++      "Comment": "0x0f 0xc6 same-source reverse",
++      "ExpectedArm64ASM": []
++    },
++    "shufps xmm0, xmm0, 0xe4": {
++      "ExpectedInstructionCount": 0,
++      "Comment": "0x0f 0xc6 same-source identity",
++      "ExpectedArm64ASM": []
++    },
+     "bswap eax": {
+       "ExpectedInstructionCount": 1,
+       "Comment": "0x0f 0xc8",
+diff --git a/unittests/InstructionCountCI/VEX_map1.json b/unittests/InstructionCountCI/VEX_map1.json
+index 959d3de..681a603 100644
+--- a/unittests/InstructionCountCI/VEX_map1.json
++++ b/unittests/InstructionCountCI/VEX_map1.json
+@@ -2575,6 +2575,13 @@
+         "zip1 v16.2d, v2.2d, v3.2d"
+       ]
+     },
++    "vshufps xmm0, xmm1, xmm1, 11100100b": {
++      "ExpectedInstructionCount": 0,
++      "Comment": [
++        "Map 1 0b00 0xC6 128-bit same-source identity"
++      ],
++      "ExpectedArm64ASM": []
++    },
+     "vshufps ymm0, ymm1, ymm2, 00000000b": {
+       "ExpectedInstructionCount": 12,
+       "Comment": [
+@@ -2726,6 +2733,13 @@
+         "zip2 v16.2d, v17.2d, v18.2d"
+       ]
+     },
++    "vshufpd xmm0, xmm1, xmm1, 10b": {
++      "ExpectedInstructionCount": 0,
++      "Comment": [
++        "Map 1 0b01 0xC6 128-bit same-source identity"
++      ],
++      "ExpectedArm64ASM": []
++    },
+     "vshufpd ymm0, ymm1, ymm2, 0000b": {
+       "ExpectedInstructionCount": 1,
+       "Comment": [
+diff --git a/unittests/InstructionCountCI/VEX_map3.json b/unittests/InstructionCountCI/VEX_map3.json
+index ee79f08..abf3b1b 100644
+--- a/unittests/InstructionCountCI/VEX_map3.json
++++ b/unittests/InstructionCountCI/VEX_map3.json
+@@ -807,6 +807,13 @@
+         "dup v16.4s, v17.s[3]"
+       ]
+     },
++    "vpermilps xmm0, xmm1, 11100100b": {
++      "ExpectedInstructionCount": 0,
++      "Comment": [
++        "Map 3 0b01 0x03 128-bit identity"
++      ],
++      "ExpectedArm64ASM": []
++    },
+     "vpermilps ymm0, ymm1, 00000000b": {
+       "ExpectedInstructionCount": 7,
+       "Comment": [

@@ -1,0 +1,94 @@
+From cfde52783be0676334a315e5c06c6aa7e5a8c6cc Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:17:24 +0100
+Subject: [PATCH] DiskCache: leak dead WorkQueueThread in forked child to
+ prevent glibc cond_destroy hang
+
+---
+ FEXCore/Source/Interface/Core/DiskCache.cpp     |  8 +++++---
+ FEXCore/Source/Utils/WorkQueueThread.cpp        | 13 -------------
+ FEXCore/include/FEXCore/Utils/WorkQueueThread.h |  7 -------
+ 3 files changed, 5 insertions(+), 23 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index c0f6ea9..9f0ad40 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -836,7 +836,7 @@ namespace DiskCache {
+             }
+             if (DiffCount) {
+               uint64_t DiffStart = DiffOffset >= 8 ? DiffOffset - 8 : 0;
+-              uint64_t DiffContextBytes = std::min<uint64_t>(16, Entry.GuestSize - DiffStart);
++              uint64_t DiffContextBytes = std::min<uint64_t>(16, SnapGuestSize - DiffStart);
+               auto LiveDump = fmt::join(std::span<const uint8_t> {LiveGuest + DiffStart, DiffContextBytes}, " ");
+               auto CacheDump = fmt::join(std::span<const uint8_t> {CachedGuest + DiffStart, DiffContextBytes}, " ");
+               auto KeyPrefix = (Region && Region->FileStartVA) ? "file" : "anon";
+@@ -1359,8 +1359,10 @@ namespace DiskCache {
+       IndexLock.StealAndDropActiveLocks();
+       WritingDiskCache = false;
+       if (Writer) {
+-        Writer->ResetAfterFork();
+-        Writer.reset();
++        // Intentionally leak the dead parent writer thread object in the forked child:
++        // ~WorkQueueThread() destroys std::condition_variable (glibc pthread_cond_destroy hangs
++        // forever when parent worker was parked in CV.wait()) and Queue (potentially torn across fork).
++        (void)Writer.release();
+       }
+       if (RWCacheDB) {
+         // Never retain writable cache/index FDs in child; mapped RW regions/memory LRU remain readable.
+diff --git a/FEXCore/Source/Utils/WorkQueueThread.cpp b/FEXCore/Source/Utils/WorkQueueThread.cpp
+index 8e59c07..27db622 100644
+--- a/FEXCore/Source/Utils/WorkQueueThread.cpp
++++ b/FEXCore/Source/Utils/WorkQueueThread.cpp
+@@ -9,13 +9,6 @@ WorkQueueThread::WorkQueueThread(FEXCore::Threads::Flags ThreadFlags, const char
+ }
+ 
+ WorkQueueThread::~WorkQueueThread() {
+-#ifndef _WIN32
+-  if (ForkedChild) {
+-    // After fork() the worker thread no longer exists in the child and Mutex may have been left locked.
+-    Thread.release();
+-    return;
+-  }
+-#endif
+   {
+     std::unique_lock lk {Mutex};
+     Stop = true;
+@@ -27,12 +20,6 @@ WorkQueueThread::~WorkQueueThread() {
+   }
+ }
+ 
+-#ifndef _WIN32
+-void WorkQueueThread::ResetAfterFork() {
+-  ForkedChild = true;
+-  Thread.release();
+-}
+-#endif
+ 
+ void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
+   {
+diff --git a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+index eaa9efb..49a6da5 100644
+--- a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
++++ b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+@@ -23,10 +23,6 @@ public:
+ 
+   void QueueWork(fextl::unique_ptr<WorkItem> Work);
+ 
+-#ifndef _WIN32
+-  void ResetAfterFork();
+-#endif
+-
+ private:
+   // static function for the ::Thread to refer to
+   static void* ThreadEntry(void* Self) {
+@@ -39,9 +35,6 @@ private:
+   std::condition_variable CV;
+   fextl::deque<fextl::unique_ptr<WorkItem>> Queue;
+   bool Stop = false;
+-#ifndef _WIN32
+-  bool ForkedChild = false;
+-#endif
+ 
+   fextl::unique_ptr<FEXCore::Threads::Thread> Thread;
+ };

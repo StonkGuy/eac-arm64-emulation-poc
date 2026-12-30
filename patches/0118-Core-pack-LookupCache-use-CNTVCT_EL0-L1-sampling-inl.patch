@@ -1,0 +1,464 @@
+From 55f7f50d5e37c93874cafe5f0ffc5b5ed0bb0ab6 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:55:32 +0100
+Subject: [PATCH] Core: pack LookupCache, use CNTVCT_EL0 L1 sampling, inline
+ CompileBlock page vectors, and add CTR_EL0.IDC/DIC ClearICache
+
+---
+ CodeEmitter/CodeEmitter/Buffer.h              |  17 +++
+ FEXCore/Source/Interface/Core/Core.cpp        | 108 ++++++++++++++++--
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  36 +++---
+ FEXCore/Source/Interface/Core/LookupCache.cpp |   7 +-
+ FEXCore/Source/Interface/Core/LookupCache.h   |  45 ++++++--
+ FEXCore/Source/Utils/ArchHelpers/Arm64.cpp    |  14 +++
+ FEXCore/unittests/APITests/LookupCache.cpp    |  26 +++++
+ 7 files changed, 215 insertions(+), 38 deletions(-)
+
+diff --git a/CodeEmitter/CodeEmitter/Buffer.h b/CodeEmitter/CodeEmitter/Buffer.h
+index 602eeb6..32b85d1 100644
+--- a/CodeEmitter/CodeEmitter/Buffer.h
++++ b/CodeEmitter/CodeEmitter/Buffer.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -63,6 +64,22 @@ public:
+   }
+ 
+   static void ClearICache(void* Begin, std::size_t Length) {
++#if defined(__aarch64__) && defined(__linux__)
++    // Fast path when both CTR_EL0.IDC (bit 28) and CTR_EL0.DIC (bit 29) are set:
++    // no per-line dc cvau / ic ivau loop is needed; dsb ishst + isb suffices.
++    static std::atomic<uint8_t> CachedIDCDIC {0};
++    uint8_t State = CachedIDCDIC.load(std::memory_order_relaxed);
++    if (State == 0) {
++      uint64_t CTR {};
++      __asm__ volatile("mrs %0, ctr_el0" : "=r"(CTR));
++      State = ((CTR >> 28) & 0x3U) == 0x3U ? 1 : 2;
++      CachedIDCDIC.store(State, std::memory_order_relaxed);
++    }
++    if (State == 1) {
++      __asm__ volatile("dsb ishst; isb" ::: "memory");
++      return;
++    }
++#endif
+     __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 2c65a3d..7b46b00 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -875,8 +875,99 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
++template<typename T, size_t InlineCap>
++class SmallInlineVector {
++public:
++  SmallInlineVector() = default;
++  SmallInlineVector(const SmallInlineVector&) = delete;
++  SmallInlineVector& operator=(const SmallInlineVector&) = delete;
++
++  void reserve(size_t NewCap) {
++    if (NewCap > InlineCap) {
++      if (!Spilled) {
++        SpillToHeap(NewCap);
++      } else {
++        Heap.reserve(NewCap);
++      }
++    }
++  }
++
++  void push_back(const T& Val) {
++    if (Spilled) {
++      Heap.push_back(Val);
++      return;
++    }
++    if (Count < InlineCap) {
++      Inline[Count++] = Val;
++      return;
++    }
++    SpillToHeap(InlineCap * 2);
++    Heap.push_back(Val);
++  }
++
++  template<typename It>
++  void assign_range(It Begin, It End) {
++    const size_t N = static_cast<size_t>(std::distance(Begin, End));
++    if (N <= InlineCap && !Spilled) {
++      std::copy(Begin, End, Inline.data());
++      Count = N;
++      return;
++    }
++    if (!Spilled) {
++      Spilled = true;
++      Count = 0;
++    }
++    Heap.assign(Begin, End);
++  }
++
++  bool empty() const {
++    return Spilled ? Heap.empty() : Count == 0;
++  }
++
++  size_t size() const {
++    return Spilled ? Heap.size() : Count;
++  }
++
++  T* data() {
++    return Spilled ? Heap.data() : Inline.data();
++  }
++
++  const T* data() const {
++    return Spilled ? Heap.data() : Inline.data();
++  }
++
++  operator std::span<const T>() const {
++    return {data(), size()};
++  }
++
++  operator std::span<T>() {
++    return {data(), size()};
++  }
++
++  std::span<const T> span() const {
++    return {data(), size()};
++  }
++
++  std::span<T> span() {
++    return {data(), size()};
++  }
++
++private:
++  void SpillToHeap(size_t ReserveCap) {
++    Heap.reserve(ReserveCap);
++    Heap.insert(Heap.end(), Inline.data(), Inline.data() + Count);
++    Spilled = true;
++    Count = 0;
++  }
++
++  std::array<T, InlineCap> Inline {};
++  fextl::vector<T> Heap {};
++  size_t Count {0};
++  bool Spilled {false};
++};
++
+ static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* SyscallHandler, FEXCore::Core::InternalThreadState* Thread,
+-                                           fextl::vector<uint64_t>& UnregisteredPages) {
++                                           std::span<uint64_t> UnregisteredPages) {
+   if (UnregisteredPages.empty()) {
+     return;
+   }
+@@ -1113,7 +1204,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit.HostCode);
+       if (LoadedCode.BlockBegin) {
+         // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
+-        fextl::vector<uint64_t> UnregisteredPages;
++        SmallInlineVector<uint64_t, 8> UnregisteredPages;
+         {
+           auto rlk = Thread->LookupCache->AcquireReadLock();
+           for (auto& CodePage : Hit.GuestPages) {
+@@ -1123,7 +1214,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+           }
+         }
+         // Protect before publishing, see the comment at the JIT path below.
+-        MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
++        MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
+ 
+         LOGMAN_THROW_A_FMT(Hit.EntryPointRIPs.size() == Hit.EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
+ 
+@@ -1223,7 +1314,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+ 
+   const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
+     NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
+-  fextl::vector<uint64_t> CodePages;
++  SmallInlineVector<uint64_t, 8> CodePages;
+ 
+   if (NeedsAddGuestCodeRanges) {
+     // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
+@@ -1233,10 +1324,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     // page skips the protection once it sees the page registered, and would otherwise run its block (and write to the
+     // page without faulting) before the first thread's mprotect lands. Invalidation can't interleave here, it takes
+     // CodeInvalidationMutex exclusively.
+-    CodePages.reserve(BlockInfo->CodePages.size());
+-    CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
++    CodePages.assign_range(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+ 
+-    fextl::vector<uint64_t> UnregisteredPages;
++    SmallInlineVector<uint64_t, 8> UnregisteredPages;
+     {
+       auto rlk = Thread->LookupCache->AcquireReadLock();
+       for (auto CodePage : BlockInfo->CodePages) {
+@@ -1245,7 +1335,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+         }
+       }
+     }
+-    MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
++    MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages.span());
+   }
+ 
+   // Phase 2: Disk Cache / CodeMap outside LookupCache lock
+@@ -1279,7 +1369,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+ 
+     // Insert to lookup cache
+     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+-      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages, HostAddr, wlk);
++      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages.span(), HostAddr, wlk);
+     }
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 6bffbfd..94b642c 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -547,21 +547,26 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     // If TF is set, the cache must be skipped as different code needs to be generated.
+     Frame->State.rip = GuestRip;
+     return Frame->Pointers.DispatcherLoopTop;
+-  } else {
+-    {
+-      // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
+-      auto lk_inval =
+-        GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+-      HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
+-    }
+-    if (!HostCode) {
+-      // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
+-      auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+-      HostCode = static_cast<Context::ContextImpl*>(Thread->CTX)->CompileBlock(Frame, GuestRip, 0);
+-      if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
+-        return HostCode;
+-      }
++  }
++
++  auto* CTXImpl = static_cast<Context::ContextImpl*>(Thread->CTX);
++  // Hold CodeInvalidationMutex shared across FindBlock -> branch patch -> AddBlockLink on the hit path.
++  auto AcquireInvalLock = [&]() {
++    return GuardSignalDeferringSection<std::shared_lock>(CTXImpl->CodeInvalidationMutex, Thread);
++  };
++  std::optional<decltype(AcquireInvalLock())> lk_inval;
++  lk_inval.emplace(AcquireInvalLock());
++
++  HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
++  if (!HostCode) {
++    lk_inval.reset();
++    // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
++    auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
++    HostCode = CTXImpl->CompileBlock(Frame, GuestRip, 0);
++    if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
++      return HostCode;
+     }
++    lk_inval.emplace(AcquireInvalLock());
+   }
+ 
+   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
+@@ -573,9 +578,6 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
+   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
+ 
+-  // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
+-  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+-
+   // Lock here is necessary to prevent simultaneous linking and delinking
+   auto lk = Thread->LookupCache->AcquireWriteLock();
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 3aee818..e339869 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -25,7 +25,12 @@ GuestToHostMap::GuestToHostMap()
+ 
+ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   : ctx {CTX}
+-  , LastPeriod {std::chrono::steady_clock::now()} {
++#ifdef ARCHITECTURE_arm64
++  , LastPeriodCycles {FEXCore::Utils::SpinWaitLock::GetCycleCounter()}
++#else
++  , LastPeriod {std::chrono::steady_clock::now()}
++#endif
++{
+ 
+   const size_t L2Size = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE;
+   TotalCacheSize = L2Size + MAX_L1_SIZE;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index b2d9499..f4aae17 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -4,6 +4,7 @@
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/SHMStats.h>
++#include <FEXCore/Utils/SpinWaitLock.h>
+ #include <FEXCore/Utils/WritePriorityMutex.h>
+ 
+ #include <FEXCore/fextl/map.h>
+@@ -36,7 +37,7 @@ namespace detail {
+     const uint64_t PageCount = EndPage - StartPage + 1;
+ 
+     bool Found = false;
+-    if (PageCount <= PageMap.size()) {
++    if (PageCount <= (PageMap.size() >> 3)) {
+       for (uint64_t Page = StartPage; Page <= EndPage; ++Page) {
+         auto it = PageMap.find(Page);
+         if (it != PageMap.end()) {
+@@ -423,8 +424,7 @@ public:
+     UpdateDynamicL1StatsSlow(Thread, GuestAddress, HostCode);
+   }
+ 
+-  GuestToHostMap* Shared = nullptr;
+-  DiskCache::CodeHitData DiskCacheHitScratch {};
++
+ 
+   // Returns true if the page already holds translated code. SMC tracking write-protects a page before its first block
+   // is published with AddBlockExecutableRange, so a page that holds code is protected (or verified) already.
+@@ -567,11 +567,18 @@ public:
+ private:
+   __attribute__((noinline)) void
+   UpdateDynamicL1StatsSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
++#ifdef ARCHITECTURE_arm64
++    const uint64_t CurrentCycles = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
++    const uint64_t ElapsedCycles = CurrentCycles - LastPeriodCycles;
++    const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
++    if (Freq != 0 && (ElapsedCycles * 4U) >= Freq) {
++      const uint64_t PeriodMs = std::max<uint64_t>(1, (ElapsedCycles * 1000ULL) / Freq);
++#else
+     const auto CurrentTime = std::chrono::steady_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+     if (Period >= SamplePeriod) {
+-      // If larger than the sample period then check if we need to increase L1 cache size.
+-      const uint64_t PeriodMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count());
++      const uint64_t PeriodMs = std::max<uint64_t>(1, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()));
++#endif
+       const __uint128_t ScaledHits = static_cast<__uint128_t>(L2L3CacheHits) * 1000U;
+ 
+       if (ScaledHits >= static_cast<__uint128_t>(DynamicL1CacheIncreaseCountHeuristic()) * PeriodMs) {
+@@ -606,7 +613,11 @@ private:
+       }
+ 
+       // Update Last period to start again.
++#ifdef ARCHITECTURE_arm64
++      LastPeriodCycles = CurrentCycles;
++#else
+       LastPeriod = CurrentTime;
++#endif
+       L2L3CacheHits = 0;
+     }
+   }
+@@ -703,23 +714,31 @@ private:
+     return PageMemory + NewBase;
+   }
+ 
+-  // Hot lookup fields first so they sit alongside `Shared` on the first cache line(s).
+-  uintptr_t PagePointer;
+-  uintptr_t L1Pointer;
+-  uintptr_t L1PointerMask;
++public:
++  // Hot lookup fields packed into the first 64-byte cache line.
++  GuestToHostMap* Shared = nullptr;
++
++private:
++  uintptr_t PagePointer {};
++  uintptr_t L1Pointer {};
++  uintptr_t L1PointerMask {};
+   uint64_t VirtualMemSize {};
+   uint64_t L2L3CacheHits {};
+   FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
+   FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
+ 
+-  uintptr_t PageMemory;
+-  size_t TotalCacheSize;
++  uintptr_t PageMemory {};
++  size_t TotalCacheSize {};
+   size_t AllocateOffset {};
+ 
+   FEXCore::Context::ContextImpl* ctx;
+   size_t CurrentL1Entries = MIN_L1_ENTRIES;
++#ifdef ARCHITECTURE_arm64
++  uint64_t LastPeriodCycles {};
++#else
+   std::chrono::steady_clock::time_point LastPeriod {};
+   constexpr static std::chrono::milliseconds SamplePeriod {250};
++#endif
+   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
+ 
+@@ -746,5 +765,9 @@ private:
+   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
+   fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+   KnownBlockEntry KnownCachedBlocks[KNOWN_CACHED_BLOCKS_ENTRIES] {};
++
++public:
++  // Cold scratch buffer placed after hot lookup members so fast lookups stay in L1 cache lines.
++  DiskCache::CodeHitData DiskCacheHitScratch {};
+ };
+ } // namespace FEXCore
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 01e5bb2..2a615c8 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -120,6 +120,20 @@ static constexpr uint32_t GetRmReg(uint32_t Instr) {
+ }
+ 
+ static void ClearICache(void* Begin, std::size_t Length) {
++#if defined(__aarch64__) && defined(__linux__)
++  static std::atomic<uint8_t> CachedIDCDIC {0};
++  uint8_t State = CachedIDCDIC.load(std::memory_order_relaxed);
++  if (State == 0) {
++    uint64_t CTR {};
++    __asm__ volatile("mrs %0, ctr_el0" : "=r"(CTR));
++    State = ((CTR >> 28) & 0x3U) == 0x3U ? 1 : 2;
++    CachedIDCDIC.store(State, std::memory_order_relaxed);
++  }
++  if (State == 1) {
++    __asm__ volatile("dsb ishst; isb" ::: "memory");
++    return;
++  }
++#endif
+   __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
+ }
+ 
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index 1858f46..286fa2b 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -20,6 +20,8 @@
+ #include <optional>
+ #include <span>
+ #include <thread>
++#include <unordered_map>
++#include <vector>
+ 
+ namespace {
+ class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+@@ -659,3 +661,27 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - FastL3Table rehash, r
+   }
+   CHECK(Cache()->FindBlock(Thread, PostClearGuest) == PostClearHost);
+ }
++
++TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - hot fields precede DiskCacheHitScratch and InvalidatePageMapRange threshold") {
++  CHECK(reinterpret_cast<uintptr_t>(&Cache()->Shared) == reinterpret_cast<uintptr_t>(Cache()));
++  CHECK(reinterpret_cast<uintptr_t>(&Cache()->DiskCacheHitScratch) >= reinterpret_cast<uintptr_t>(Cache()) + 16384);
++
++  std::unordered_map<uint64_t, std::vector<uint64_t>> PageMap;
++  for (uint64_t p = 100; p < 120; ++p) {
++    PageMap[p] = {p << 12};
++  }
++  // 20 pages in PageMap -> PageMap.size() >> 3 == 2.
++  // 2-page range takes find() branch; 4-page range takes map scan branch; both remove matching pages accurately.
++  size_t Evicted = 0;
++  CHECK(FEXCore::detail::InvalidatePageMapRange(PageMap, 100ULL << 12, 2ULL << 12, [&](const auto& Entries) {
++    Evicted += Entries.size();
++  }));
++  CHECK(Evicted == 2);
++  CHECK(PageMap.size() == 18);
++
++  CHECK(FEXCore::detail::InvalidatePageMapRange(PageMap, 110ULL << 12, 4ULL << 12, [&](const auto& Entries) {
++    Evicted += Entries.size();
++  }));
++  CHECK(Evicted == 6);
++  CHECK(PageMap.size() == 14);
++}

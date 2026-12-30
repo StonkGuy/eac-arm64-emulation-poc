@@ -1,0 +1,54 @@
+From 9891a2958678c84d1a5d9f8f219c09b2401de85e Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:15:25 +0100
+Subject: [PATCH] LookupCache/Core: remove per-iteration exact reserve calls
+ and update Context doc
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp      | 1 -
+ FEXCore/Source/Interface/Core/LookupCache.h | 1 -
+ FEXCore/include/FEXCore/Core/Context.h      | 7 ++++---
+ 3 files changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index d2a96e5..29c2ff6 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1329,7 +1329,6 @@ FEXCore::Context::CodeRangeInvalidationResult ContextImpl::InvalidateCodeBuffers
+           if (MatchingBuffers == 0) {
+             Combined.InvalidatedEntries = std::move(Sub.InvalidatedEntries);
+           } else {
+-            Combined.InvalidatedEntries.reserve(Combined.InvalidatedEntries.size() + Sub.InvalidatedEntries.size());
+             for (const uint64_t Entry : Sub.InvalidatedEntries.span()) {
+               Combined.InvalidatedEntries.push_back(Entry);
+             }
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 82a7abb..980f4f6 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -295,7 +295,6 @@ struct GuestToHostMap {
+     }
+     Result.FoundCode = detail::InvalidatePageMapRange(CodePages, Start, Length, [&](const auto& Entrypoints) {
+       ++Result.InvalidatedPageCount;
+-      Result.InvalidatedEntries.reserve(Result.InvalidatedEntries.size() + Entrypoints.size());
+       for (const auto& Entry : Entrypoints) {
+         Erase(Entry, lk);
+         Result.InvalidatedEntries.push_back(Entry);
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 6d3f8f9..3f28aa4 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -157,9 +157,10 @@ public:
+   /// thread). Cheaper than visiting every thread: it only bumps an epoch that the threads compare when they next decode.
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateExecutableRangeCaches() = 0;
+ 
+-  /// Drops translated code in the range from every code buffer. Returns the invalidated block entrypoints (up to
+-  /// InlineEntryLimit before setting Overflowed) and whether any translated code was found; when FoundCode is false no
+-  /// thread's lookup caches can refer to the range either (see InvalidateThreadCachedCodeRange).
++  /// Drops translated code in the range from every code buffer. Returns the invalidated block entrypoints
++  /// (stored inline up to InlineEntryLimit and spilled to heap if larger) and whether any translated code
++  /// was found; when FoundCode is false no thread's lookup caches can refer to the range either (see
++  /// InvalidateThreadCachedCodeRange).
+   FEX_DEFAULT_VISIBILITY virtual CodeRangeInvalidationResult InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start,
+                                                                       uint64_t Length, const CodeRangeInvalidationResult& Result) = 0;

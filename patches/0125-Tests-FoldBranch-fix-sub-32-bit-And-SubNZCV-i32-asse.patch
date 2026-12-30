@@ -1,0 +1,58 @@
+From aa9a3329c47b5b6e693e9ec73fb6f2b8fe4ef821 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:18:39 +0100
+Subject: [PATCH] Tests/FoldBranch: fix sub-32-bit And+SubNZCV(i32) assertion
+ and narrow Constant(0) operands
+
+---
+ .../unittests/APITests/FoldBranchAndVExtract.cpp | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+index 65c28ba..cdb377c 100644
+--- a/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
++++ b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+@@ -954,16 +954,22 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
+     }
+ 
+     // Regression guard: sub-32-bit OP_AND executes as 32-bit on AArch64;
+-    // And(i8, Src, 0x101) + SubNZCV(i32, And, 0) tests bits {0, 8} and must NOT fold to tbz bit 0.
++    // And(i8, Src, 0x101) + SubNZCV(i32, And, 0) tests bits {0, 8} and must NOT fold to tbz bit 0
++    // (instead FoldBranch folds the i32Bit SubNZCV(Masked, 0) to cbnz wMasked while retaining OP_AND).
+     {
+       IRBufferGuard Guard(Emit);
++      FEXCore::IR::Ref Masked {};
+       auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::NEQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
+-        auto Masked = Emit->_And(FEXCore::IR::OpSize::i8Bit, Src, Emit->_InlineConstant(0x101));
++        Masked = Emit->_And(FEXCore::IR::OpSize::i8Bit, Src, Emit->_InlineConstant(0x101));
+         Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, Masked, Emit->_InlineConstant(0));
+       });
+       auto View = Emit->ViewIR();
+       auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
+-      CHECK(Jump->FromNZCV);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::NEQ);
++      CHECK(Jump->CompareSize == FEXCore::IR::OpSize::i32Bit);
++      CHECK(View.GetNode(Jump->Cmp1) == Masked);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_SUBNZCV));
+       CHECK(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_AND));
+     }
+ 
+@@ -972,7 +978,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
+       IRBufferGuard Guard(Emit);
+       auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
+         auto Masked = Emit->_And(FEXCore::IR::OpSize::i8Bit, Src, Emit->_InlineConstant(0x101));
+-        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Masked, Emit->_InlineConstant(0));
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Masked, Emit->Constant(0));
+       });
+       auto View = Emit->ViewIR();
+       auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
+@@ -1111,7 +1117,7 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
+     for (auto Cond : {FEXCore::IR::CondClass::MI, FEXCore::IR::CondClass::SLT}) {
+       IRBufferGuard Guard(Emit);
+       auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
+-        Emit->_AddNZCV(FEXCore::IR::OpSize::i16Bit, Src, Emit->_InlineConstant(0));
++        Emit->_AddNZCV(FEXCore::IR::OpSize::i16Bit, Src, Emit->Constant(0));
+       });
+       auto View = Emit->ViewIR();
+       auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);

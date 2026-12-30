@@ -1,0 +1,1921 @@
+From be346dfda4711361aec8e188bb1a8ccbb5be9e22 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:10:27 +0100
+Subject: [PATCH] InstCountCI: update BinaryCacheVersion to 33579 (Rev 3) and
+ push/pop counts
+
+Combine #40 cross-instruction push/pop ExpectedInstructionCount/ExpectedArm64ASM updates with DiskCache::FormatVersion Rev 3 (0x832b = 33579) across all 108 InstructionCountCI JSON files.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ unittests/InstructionCountCI/AFP/H0F3A.json   |  2 +-
+ .../AFP/SVE256/Secondary.json                 |  2 +-
+ .../AFP/SVE256/Secondary_REP.json             |  2 +-
+ .../AFP/SVE256/Secondary_REPNE.json           |  2 +-
+ .../InstructionCountCI/AFP/Secondary.json     |  2 +-
+ .../InstructionCountCI/AFP/Secondary_REP.json |  2 +-
+ .../AFP/Secondary_REPNE.json                  |  2 +-
+ .../InstructionCountCI/AFP/VEX_map1.json      |  2 +-
+ .../InstructionCountCI/AFP/VEX_map3.json      |  2 +-
+ unittests/InstructionCountCI/AVX128/FMA4.json |  2 +-
+ .../InstructionCountCI/AVX128/VEX_map1.json   |  2 +-
+ .../AVX128/VEX_map1_FCMA.json                 |  2 +-
+ .../AVX128/VEX_map1_SVE128.json               |  2 +-
+ .../AVX128/VEX_map1_flagm.json                |  2 +-
+ .../InstructionCountCI/AVX128/VEX_map2.json   |  2 +-
+ .../AVX128/VEX_map2_AFP.json                  |  2 +-
+ .../AVX128/VEX_map2_DOTPROD.json              |  2 +-
+ .../AVX128/VEX_map2_I8MM.json                 |  2 +-
+ .../AVX128/VEX_map2_SVE128.json               |  2 +-
+ .../AVX128/VEX_map2_flagm.json                |  2 +-
+ .../InstructionCountCI/AVX128/VEX_map3.json   |  2 +-
+ .../AVX128/VEX_map3_SVE128.json               |  2 +-
+ .../AVX128/VEX_map_group.json                 |  2 +-
+ unittests/InstructionCountCI/Atomics.json     |  2 +-
+ .../InstructionCountCI/Crypto/H0F38.json      |  2 +-
+ .../Crypto/H0F38_SVE128.json                  |  2 +-
+ .../InstructionCountCI/Crypto/H0F3A.json      |  2 +-
+ unittests/InstructionCountCI/DDD.json         |  2 +-
+ .../FEXOpt/AddressingLimitations.json         |  2 +-
+ .../FEXOpt/AddressingLimitations_32Bit.json   |  2 +-
+ .../InstructionCountCI/FEXOpt/MultiInst.json  | 33 ++++++++++++-------
+ .../FEXOpt/MultiInst_32bit.json               |  2 +-
+ .../FEXOpt/MultiInst_AFP.json                 |  2 +-
+ .../FEXOpt/MultiInst_TSO.json                 |  2 +-
+ .../FEXOpt/MultiInst_TSO_32bit.json           |  2 +-
+ .../InstructionCountCI/FEXOpt/Peephole.json   |  2 +-
+ .../FEXOpt/Peephole_SVE128.json               |  2 +-
+ .../InstructionCountCI/FEXOpt/libnss.json     |  2 +-
+ .../InstructionCountCI/FlagM/Atomics.json     |  2 +-
+ .../InstructionCountCI/FlagM/FlagOpts.json    |  2 +-
+ unittests/InstructionCountCI/FlagM/H0F38.json |  2 +-
+ .../InstructionCountCI/FlagM/HotBlocks.json   | 13 +++++---
+ .../FlagM/HotBlocks_32Bit.json                |  2 +-
+ .../FlagM/HotBlocks_AFP.json                  |  2 +-
+ .../FlagM/HotBlocks_TSO_32Bit.json            |  7 ++--
+ .../InstructionCountCI/FlagM/Primary.json     |  2 +-
+ .../FlagM/PrimaryGroup.json                   |  2 +-
+ .../FlagM/Primary_32Bit.json                  |  2 +-
+ .../InstructionCountCI/FlagM/Secondary.json   |  2 +-
+ .../FlagM/SecondaryGroup.json                 |  2 +-
+ .../FlagM/SecondaryModRM.json                 |  2 +-
+ .../FlagM/Secondary_OpSize.json               |  2 +-
+ .../FlagM/Secondary_REP.json                  |  2 +-
+ .../FlagM/Secondary_REP_CSSC.json             |  2 +-
+ .../InstructionCountCI/FlagM/VEX_map1.json    |  2 +-
+ .../InstructionCountCI/FlagM/VEX_map2.json    |  2 +-
+ .../FlagM/VEX_map_group.json                  |  2 +-
+ .../FlagM/x87-Crysis2Max-fmodel.json          |  7 ++--
+ .../FlagM/x87-HalfLife.json                   | 23 ++++++++-----
+ .../FlagM/x87-Oblivion.json                   |  7 ++--
+ .../FlagM/x87-Psychonauts.json                | 18 ++++++----
+ unittests/InstructionCountCI/FlagM/x87.json   |  2 +-
+ .../FlagM/x87_f64-Crysis2Max-fmodel.json      |  7 ++--
+ .../FlagM/x87_f64-HalfLife.json               | 23 ++++++++-----
+ .../FlagM/x87_f64-Oblivion.json               |  7 ++--
+ .../FlagM/x87_f64-Psychonauts.json            | 18 ++++++----
+ .../InstructionCountCI/FlagM/x87_f64.json     |  2 +-
+ unittests/InstructionCountCI/H0F38.json       |  2 +-
+ unittests/InstructionCountCI/H0F3A.json       |  2 +-
+ .../InstructionCountCI/H0F3A_SVE128.json      |  2 +-
+ .../InstructionCountCI/MOPS/Primary.json      |  2 +-
+ unittests/InstructionCountCI/Primary.json     |  2 +-
+ .../InstructionCountCI/PrimaryGroup.json      |  2 +-
+ .../InstructionCountCI/Primary_32Bit.json     |  2 +-
+ unittests/InstructionCountCI/RPRES/DDD.json   |  2 +-
+ .../InstructionCountCI/RPRES/Secondary.json   |  2 +-
+ .../RPRES/Secondary_REP_AFP.json              |  2 +-
+ .../RPRES/VEX_map1_AFP.json                   |  2 +-
+ unittests/InstructionCountCI/Repeat.json      |  2 +-
+ .../InstructionCountCI/SSE42_Strings.json     |  2 +-
+ unittests/InstructionCountCI/Secondary.json   |  2 +-
+ .../InstructionCountCI/SecondaryGroup.json    |  2 +-
+ .../InstructionCountCI/SecondaryModRM.json    |  2 +-
+ .../InstructionCountCI/Secondary_32Bit.json   |  2 +-
+ .../InstructionCountCI/Secondary_OpSize.json  |  2 +-
+ .../Secondary_OpSize_FCMA.json                |  2 +-
+ .../Secondary_OpSize_SVE128.json              |  2 +-
+ .../Secondary_OpSize_SVE256.json              |  2 +-
+ .../InstructionCountCI/Secondary_REP.json     |  2 +-
+ .../InstructionCountCI/Secondary_REPNE.json   |  2 +-
+ .../Secondary_REPNE_FCMA.json                 |  2 +-
+ .../Secondary_REPNE_SVE128.json               |  2 +-
+ .../Secondary_REP_FRINTTS.json                |  2 +-
+ .../InstructionCountCI/Secondary_SVE128.json  |  2 +-
+ unittests/InstructionCountCI/VEX_map1.json    |  2 +-
+ .../InstructionCountCI/VEX_map1_FCMA.json     |  2 +-
+ .../InstructionCountCI/VEX_map1_FRINTTS.json  |  2 +-
+ unittests/InstructionCountCI/VEX_map2.json    |  2 +-
+ .../InstructionCountCI/VEX_map2_DOTPROD.json  |  2 +-
+ .../InstructionCountCI/VEX_map2_I8MM.json     |  2 +-
+ .../VEX_map2_svebitperm.json                  |  2 +-
+ unittests/InstructionCountCI/VEX_map3.json    |  2 +-
+ .../InstructionCountCI/VEX_map_group.json     |  2 +-
+ unittests/InstructionCountCI/X87ldst-SVE.json |  2 +-
+ unittests/InstructionCountCI/x87.json         |  2 +-
+ unittests/InstructionCountCI/x87_32Bit.json   |  2 +-
+ unittests/InstructionCountCI/x87_f64.json     |  2 +-
+ .../InstructionCountCI/x87_f64_32Bit.json     |  2 +-
+ 108 files changed, 196 insertions(+), 161 deletions(-)
+
+diff --git a/unittests/InstructionCountCI/AFP/H0F3A.json b/unittests/InstructionCountCI/AFP/H0F3A.json
+index c99fd2e..826bd0a 100644
+--- a/unittests/InstructionCountCI/AFP/H0F3A.json
++++ b/unittests/InstructionCountCI/AFP/H0F3A.json
+@@ -8,7 +8,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "roundss xmm0, xmm1, 00000000b": {
+diff --git a/unittests/InstructionCountCI/AFP/SVE256/Secondary.json b/unittests/InstructionCountCI/AFP/SVE256/Secondary.json
+index 920ba4b..f1b0adc 100644
+--- a/unittests/InstructionCountCI/AFP/SVE256/Secondary.json
++++ b/unittests/InstructionCountCI/AFP/SVE256/Secondary.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvtpi2ps xmm0, [rax]": {
+diff --git a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json
+index 9cb0828..a65567a 100644
+--- a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json
++++ b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REP.json
+@@ -9,7 +9,7 @@
+     "DisabledHostFeatures": [
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvtsi2ss xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json
+index 1443280..e04cc2b 100644
+--- a/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json
++++ b/unittests/InstructionCountCI/AFP/SVE256/Secondary_REPNE.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvtsi2sd xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/Secondary.json b/unittests/InstructionCountCI/AFP/Secondary.json
+index 8a8109a..5502ae3 100644
+--- a/unittests/InstructionCountCI/AFP/Secondary.json
++++ b/unittests/InstructionCountCI/AFP/Secondary.json
+@@ -8,7 +8,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvtpi2ps xmm0, [rax]": {
+diff --git a/unittests/InstructionCountCI/AFP/Secondary_REP.json b/unittests/InstructionCountCI/AFP/Secondary_REP.json
+index 0c15971..7bac25f 100644
+--- a/unittests/InstructionCountCI/AFP/Secondary_REP.json
++++ b/unittests/InstructionCountCI/AFP/Secondary_REP.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvtsi2ss xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/Secondary_REPNE.json b/unittests/InstructionCountCI/AFP/Secondary_REPNE.json
+index 64884fe..56781e0 100644
+--- a/unittests/InstructionCountCI/AFP/Secondary_REPNE.json
++++ b/unittests/InstructionCountCI/AFP/Secondary_REPNE.json
+@@ -8,7 +8,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvtsi2sd xmm0, eax": {
+diff --git a/unittests/InstructionCountCI/AFP/VEX_map1.json b/unittests/InstructionCountCI/AFP/VEX_map1.json
+index 25c956b..06c0164 100644
+--- a/unittests/InstructionCountCI/AFP/VEX_map1.json
++++ b/unittests/InstructionCountCI/AFP/VEX_map1.json
+@@ -9,7 +9,7 @@
+     "DisabledHostFeatures": [
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vsqrtss xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AFP/VEX_map3.json b/unittests/InstructionCountCI/AFP/VEX_map3.json
+index 8d6d101..0bf18c2 100644
+--- a/unittests/InstructionCountCI/AFP/VEX_map3.json
++++ b/unittests/InstructionCountCI/AFP/VEX_map3.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vroundss xmm0, xmm1, 00000000b": {
+diff --git a/unittests/InstructionCountCI/AVX128/FMA4.json b/unittests/InstructionCountCI/AVX128/FMA4.json
+index 90e4457..319136a 100644
+--- a/unittests/InstructionCountCI/AVX128/FMA4.json
++++ b/unittests/InstructionCountCI/AVX128/FMA4.json
+@@ -7,7 +7,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vfmaddsubps xmm0, xmm1, xmm2, xmm3": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1.json b/unittests/InstructionCountCI/AVX128/VEX_map1.json
+index a068c87..4fa1d0c 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vmovups xmm0, xmm0": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json b/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json
+index 3ab0773..3ca45e5 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1_FCMA.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vaddsubpd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json b/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json
+index 3f1d8c9..112ed50 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1_SVE128.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vmovntps [rax], xmm0": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json b/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json
+index eacfd60..9991364 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map1_flagm.json
+@@ -10,7 +10,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vucomiss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2.json b/unittests/InstructionCountCI/AVX128/VEX_map2.json
+index 9ad58dc..5fcb1d1 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2.json
+@@ -13,7 +13,7 @@
+       "I8MM",
+       "DOTPROD"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpshufb xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json b/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json
+index b729662..b9f7216 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_AFP.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vfmadd132ss xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json b/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json
+index cb5daf8..083214b 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_DOTPROD.json
+@@ -12,7 +12,7 @@
+       "SVE256",
+       "I8MM"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json b/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json
+index b80fdf6..2696daa 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_I8MM.json
+@@ -11,7 +11,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json b/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json
+index 2351b08..abba796 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_SVE128.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vmovntdqa xmm0, [rax]": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json b/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json
+index 8f08bd0..e8efb9e 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map2_flagm.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "SVEBITPERM"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vtestps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map3.json b/unittests/InstructionCountCI/AVX128/VEX_map3.json
+index 4223c64..6376c3e 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map3.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map3.json
+@@ -7,7 +7,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpermq ymm0, ymm1, 1": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json b/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json
+index c6c0c6f..5a33986 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map3_SVE128.json
+@@ -8,7 +8,7 @@
+       "AFP",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vblendvps xmm0, xmm1, xmm2, xmm3": {
+diff --git a/unittests/InstructionCountCI/AVX128/VEX_map_group.json b/unittests/InstructionCountCI/AVX128/VEX_map_group.json
+index 9c61243..f67205f 100644
+--- a/unittests/InstructionCountCI/AVX128/VEX_map_group.json
++++ b/unittests/InstructionCountCI/AVX128/VEX_map_group.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "SVE128"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpsrlw xmm0, xmm1, 0": {
+diff --git a/unittests/InstructionCountCI/Atomics.json b/unittests/InstructionCountCI/Atomics.json
+index 6fe5e56..bfd13a2 100644
+--- a/unittests/InstructionCountCI/Atomics.json
++++ b/unittests/InstructionCountCI/Atomics.json
+@@ -9,7 +9,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "lock add byte [rax], cl": {
+diff --git a/unittests/InstructionCountCI/Crypto/H0F38.json b/unittests/InstructionCountCI/Crypto/H0F38.json
+index 7f1f5b2..d32cc84 100644
+--- a/unittests/InstructionCountCI/Crypto/H0F38.json
++++ b/unittests/InstructionCountCI/Crypto/H0F38.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "sha1nexte xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json b/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json
+index 11b4121..1482285 100644
+--- a/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json
++++ b/unittests/InstructionCountCI/Crypto/H0F38_SVE128.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "sha1nexte xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Crypto/H0F3A.json b/unittests/InstructionCountCI/Crypto/H0F3A.json
+index 3aeebaf..97243ea 100644
+--- a/unittests/InstructionCountCI/Crypto/H0F3A.json
++++ b/unittests/InstructionCountCI/Crypto/H0F3A.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "pclmulqdq xmm0, xmm1, 00000b": {
+diff --git a/unittests/InstructionCountCI/DDD.json b/unittests/InstructionCountCI/DDD.json
+index b703ae3..4140869 100644
+--- a/unittests/InstructionCountCI/DDD.json
++++ b/unittests/InstructionCountCI/DDD.json
+@@ -10,7 +10,7 @@
+       "AFP",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "These 3DNow! instructions are optimal assuming that FEX doesn't SRA MMX registers",
+diff --git a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json
+index afed07d..df04086 100644
+--- a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json
++++ b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations.json
+@@ -8,7 +8,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "Instructions that explicitly push against the limits of ARM's loadstore instructions"
+diff --git a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json
+index d876f4e..4e64c5e 100644
+--- a/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json
++++ b/unittests/InstructionCountCI/FEXOpt/AddressingLimitations_32Bit.json
+@@ -8,7 +8,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "Instructions that explicitly push against the limits of ARM's loadstore instructions"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst.json b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+index 6be52a2..95113ba 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst.json
+@@ -13,7 +13,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+@@ -173,7 +173,7 @@
+     },
+     "push rax, rbx": {
+       "x86InstructionCount": 2,
+-      "ExpectedInstructionCount": 1,
++      "ExpectedInstructionCount": 2,
+       "Comment": [
+         "Mergable 64-bit pushes"
+       ],
+@@ -182,7 +182,8 @@
+         "push rbx"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp x6, x4, [x8, #-16]!"
++        "str x4, [x8, #-8]!",
++        "str x6, [x8, #-8]!"
+       ]
+     },
+     "adds xmm0, xmm1, xmm2": {
+@@ -1264,7 +1265,7 @@
+     },
+     "Sekiro spill block": {
+       "x86InstructionCount": 119,
+-      "ExpectedInstructionCount": 115,
++      "ExpectedInstructionCount": 123,
+       "Comment": [
+         "This block of code came from the settings screen when it loaded",
+         "It was originally at RIP: 0x14232cca0 and has been deobfuscated"
+@@ -1392,10 +1393,14 @@
+       ],
+       "ExpectedArm64ASM": [
+         "str x7, [x8, #8]",
+-        "stp x9, x6, [x8, #-16]!",
+-        "stp x11, x10, [x8, #-16]!",
+-        "stp x17, x16, [x8, #-16]!",
+-        "stp x29, x19, [x8, #-16]!",
++        "str x6, [x8, #-8]!",
++        "str x9, [x8, #-8]!",
++        "str x10, [x8, #-8]!",
++        "str x11, [x8, #-8]!",
++        "str x16, [x8, #-8]!",
++        "str x17, [x8, #-8]!",
++        "str x19, [x8, #-8]!",
++        "str x29, [x8, #-8]!",
+         "sub x8, x8, #0x18 (24)",
+         "ldr w7, [x5, #36]",
+         "ldr w10, [x5]",
+@@ -1501,10 +1506,14 @@
+         "mvn w27, w8",
+         "adds x26, x8, #0x18 (24)",
+         "mov x8, x26",
+-        "ldp x29, x19, [x8], #16",
+-        "ldp x17, x16, [x8], #16",
+-        "ldp x11, x10, [x8], #16",
+-        "ldp x9, x6, [x8], #16",
++        "ldr x29, [x8], #8",
++        "ldr x19, [x8], #8",
++        "ldr x17, [x8], #8",
++        "ldr x16, [x8], #8",
++        "ldr x11, [x8], #8",
++        "ldr x10, [x8], #8",
++        "ldr x9, [x8], #8",
++        "ldr x6, [x8], #8",
+         "cfinv"
+       ]
+     },
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json
+index 9cebf25..f26e9a8 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_32bit.json
+@@ -11,7 +11,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json
+index ab1d0b7..7e9257f 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_AFP.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json
+index 6e36032..967f981 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO.json
+@@ -14,7 +14,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json
+index b7a4246..a6584a9 100644
+--- a/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json
++++ b/unittests/InstructionCountCI/FEXOpt/MultiInst_TSO_32bit.json
+@@ -14,7 +14,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "These are instruction combinations that could be more optimal if FEX optimized for them"
+diff --git a/unittests/InstructionCountCI/FEXOpt/Peephole.json b/unittests/InstructionCountCI/FEXOpt/Peephole.json
+index 1696825..38569ae 100644
+--- a/unittests/InstructionCountCI/FEXOpt/Peephole.json
++++ b/unittests/InstructionCountCI/FEXOpt/Peephole.json
+@@ -13,7 +13,7 @@
+       "I8MM",
+       "DOTPROD"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "This file tracks the translations for the 'peephole' optimizations in FEX.",
+diff --git a/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json b/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json
+index 21456cd..71ad93e 100644
+--- a/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json
++++ b/unittests/InstructionCountCI/FEXOpt/Peephole_SVE128.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "This file tracks the translations for the 'peephole' optimizations in FEX.",
+diff --git a/unittests/InstructionCountCI/FEXOpt/libnss.json b/unittests/InstructionCountCI/FEXOpt/libnss.json
+index f392558..bce067d 100644
+--- a/unittests/InstructionCountCI/FEXOpt/libnss.json
++++ b/unittests/InstructionCountCI/FEXOpt/libnss.json
+@@ -12,7 +12,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [],
+   "Instructions": {
+diff --git a/unittests/InstructionCountCI/FlagM/Atomics.json b/unittests/InstructionCountCI/FlagM/Atomics.json
+index fad40c3..c6e876d 100644
+--- a/unittests/InstructionCountCI/FlagM/Atomics.json
++++ b/unittests/InstructionCountCI/FlagM/Atomics.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "lock add byte [rax], cl": {
+diff --git a/unittests/InstructionCountCI/FlagM/FlagOpts.json b/unittests/InstructionCountCI/FlagM/FlagOpts.json
+index 9c666dc..5a74764 100644
+--- a/unittests/InstructionCountCI/FlagM/FlagOpts.json
++++ b/unittests/InstructionCountCI/FlagM/FlagOpts.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Chained add": {
+diff --git a/unittests/InstructionCountCI/FlagM/H0F38.json b/unittests/InstructionCountCI/FlagM/H0F38.json
+index 5198ca5..ebca643 100644
+--- a/unittests/InstructionCountCI/FlagM/H0F38.json
++++ b/unittests/InstructionCountCI/FlagM/H0F38.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "ptest xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks.json b/unittests/InstructionCountCI/FlagM/HotBlocks.json
+index 4cab517..398a335 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "The Witcher 3": {
+@@ -252,7 +252,7 @@
+     },
+     "bytemark DivideInternalFPF": {
+       "x86InstructionCount": 13,
+-      "ExpectedInstructionCount": 12,
++      "ExpectedInstructionCount": 15,
+       "Comment": [
+         "Saw this in bytemark"
+       ],
+@@ -272,9 +272,12 @@
+         "cmp    eax,0x18"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp x29, x9, [x8, #-16]!",
+-        "stp x17, x19, [x8, #-16]!",
+-        "stp x6, x16, [x8, #-16]!",
++        "str x9, [x8, #-8]!",
++        "str x29, [x8, #-8]!",
++        "str x19, [x8, #-8]!",
++        "str x17, [x8, #-8]!",
++        "str x16, [x8, #-8]!",
++        "str x6, [x8, #-8]!",
+         "sub x8, x8, #0x18 (24)",
+         "str x5, [x8]",
+         "ldrb w14, [x11]",
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json b/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json
+index 56ab471..94d2e66 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks_32Bit.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Sonic Mania movie player": {
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json b/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json
+index 1293e2a..af7cedd 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks_AFP.json
+@@ -10,7 +10,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "FMOD scalar loop": {
+diff --git a/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json b/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json
+index 5927d88..71a1449 100644
+--- a/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/HotBlocks_TSO_32Bit.json
+@@ -13,12 +13,12 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "The Sims 1 hot block": {
+       "x86InstructionCount": 47,
+-      "ExpectedInstructionCount": 97,
++      "ExpectedInstructionCount": 98,
+       "Comment": [
+         "Hottest in-game block from The Sims 1, Legacy Collection",
+         "Consumed 6.13% of a CPU core on Oryon-1",
+@@ -93,7 +93,8 @@
+         "stlur w4, [x9, #-4]",
+         "ldapur w5, [x9, #8]",
+         "nop",
+-        "stp w10, w6, [x8, #-8]!",
++        "str w6, [x8, #-4]!",
++        "str w10, [x8, #-4]!",
+         "ldapur w10, [x9, #24]",
+         "nop",
+         "str w11, [x8, #-4]!",
+diff --git a/unittests/InstructionCountCI/FlagM/Primary.json b/unittests/InstructionCountCI/FlagM/Primary.json
+index 16e7f69..7058ecd 100644
+--- a/unittests/InstructionCountCI/FlagM/Primary.json
++++ b/unittests/InstructionCountCI/FlagM/Primary.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "add bl, cl": {
+diff --git a/unittests/InstructionCountCI/FlagM/PrimaryGroup.json b/unittests/InstructionCountCI/FlagM/PrimaryGroup.json
+index 9c77586..5866010 100644
+--- a/unittests/InstructionCountCI/FlagM/PrimaryGroup.json
++++ b/unittests/InstructionCountCI/FlagM/PrimaryGroup.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "add al, 1": {
+diff --git a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+index d41c555..2714613 100644
+--- a/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/FlagM/Primary_32Bit.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "push es": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary.json b/unittests/InstructionCountCI/FlagM/Secondary.json
+index afac808..bfbc5ed 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary.json
+@@ -11,7 +11,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "ucomiss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/SecondaryGroup.json b/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
+index 0d99b1d..d7f8fad 100644
+--- a/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
++++ b/unittests/InstructionCountCI/FlagM/SecondaryGroup.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "sgdt [rax]": {
+diff --git a/unittests/InstructionCountCI/FlagM/SecondaryModRM.json b/unittests/InstructionCountCI/FlagM/SecondaryModRM.json
+index 30cadfe..9375cb1 100644
+--- a/unittests/InstructionCountCI/FlagM/SecondaryModRM.json
++++ b/unittests/InstructionCountCI/FlagM/SecondaryModRM.json
+@@ -11,7 +11,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "xgetbv": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json b/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json
+index e330ef6..fb1203e 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary_OpSize.json
+@@ -11,7 +11,7 @@
+       "AFP",
+       "FCMA"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "ucomisd xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary_REP.json b/unittests/InstructionCountCI/FlagM/Secondary_REP.json
+index eceb61e..4d41992 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary_REP.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary_REP.json
+@@ -12,7 +12,7 @@
+       "AFP",
+       "CSSC"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "popcnt ax, bx": {
+diff --git a/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json b/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json
+index 715066e..18bf9f6 100644
+--- a/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json
++++ b/unittests/InstructionCountCI/FlagM/Secondary_REP_CSSC.json
+@@ -12,7 +12,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "popcnt ax, bx": {
+diff --git a/unittests/InstructionCountCI/FlagM/VEX_map1.json b/unittests/InstructionCountCI/FlagM/VEX_map1.json
+index f25fad9..d9555c2 100644
+--- a/unittests/InstructionCountCI/FlagM/VEX_map1.json
++++ b/unittests/InstructionCountCI/FlagM/VEX_map1.json
+@@ -12,7 +12,7 @@
+       "RPRES",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vucomiss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/VEX_map2.json b/unittests/InstructionCountCI/FlagM/VEX_map2.json
+index 8ea1c31..26e8bbb 100644
+--- a/unittests/InstructionCountCI/FlagM/VEX_map2.json
++++ b/unittests/InstructionCountCI/FlagM/VEX_map2.json
+@@ -10,7 +10,7 @@
+       "AFP",
+       "SVEBITPERM"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vtestps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/FlagM/VEX_map_group.json b/unittests/InstructionCountCI/FlagM/VEX_map_group.json
+index 98bb006..b06cebb 100644
+--- a/unittests/InstructionCountCI/FlagM/VEX_map_group.json
++++ b/unittests/InstructionCountCI/FlagM/VEX_map_group.json
+@@ -9,7 +9,7 @@
+     "DisabledHostFeatures": [
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "blsr eax, ebx": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json b/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
+index 374425d..592b027 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
++++ b/unittests/InstructionCountCI/FlagM/x87-Crysis2Max-fmodel.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -8572,7 +8572,8 @@
+         "str s2, [x7, #832]",
+         "str s5, [x7, #960]",
+         "mov x8, x9",
+-        "ldp w9, w20, [x8], #8",
++        "ldr w9, [x8], #4",
++        "ldr w20, [x8], #4",
+         "ldrb w21, [x28, #1051]",
+         "ldrb w22, [x28, #1202]",
+         "mov w23, #0x8",
+@@ -8583,7 +8584,7 @@
+         "strb w21, [x28, #1202]"
+       ],
+       "x86InstructionCount": 809,
+-      "ExpectedInstructionCount": 7755
++      "ExpectedInstructionCount": 7756
+     }
+   }
+ }
+diff --git a/unittests/InstructionCountCI/FlagM/x87-HalfLife.json b/unittests/InstructionCountCI/FlagM/x87-HalfLife.json
+index c91fbed..33925d5 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-HalfLife.json
++++ b/unittests/InstructionCountCI/FlagM/x87-HalfLife.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -1047,7 +1047,7 @@
+     },
+     "Block4": {
+       "x86InstructionCount": 54,
+-      "ExpectedInstructionCount": 75,
++      "ExpectedInstructionCount": 77,
+       "x86Insts": [
+         "push ebp",
+         "push edi",
+@@ -1105,8 +1105,10 @@
+         "fld dword [esp + 0x2c]"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp w11, w9, [x8, #-8]!",
+-        "stp w6, w10, [x8, #-8]!",
++        "str w9, [x8, #-4]!",
++        "str w11, [x8, #-4]!",
++        "str w10, [x8, #-4]!",
++        "str w6, [x8, #-4]!",
+         "subs w26, w8, #0x4c (76)",
+         "mov x27, x8",
+         "mov x8, x26",
+@@ -1546,7 +1548,7 @@
+     },
+     "Block6": {
+       "x86InstructionCount": 39,
+-      "ExpectedInstructionCount": 297,
++      "ExpectedInstructionCount": 299,
+       "x86Insts": [
+         "push ebp",
+         "push edi",
+@@ -1589,8 +1591,10 @@
+         "fstp st1"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp w11, w9, [x8, #-8]!",
+-        "stp w6, w10, [x8, #-8]!",
++        "str w9, [x8, #-4]!",
++        "str w11, [x8, #-4]!",
++        "str w10, [x8, #-4]!",
++        "str w6, [x8, #-4]!",
+         "sub w8, w8, #0x4 (4)",
+         "ldr w7, [x8, #32]",
+         "ldr w6, [x8, #36]",
+@@ -2385,7 +2389,7 @@
+     },
+     "Block10": {
+       "x86InstructionCount": 125,
+-      "ExpectedInstructionCount": 17,
++      "ExpectedInstructionCount": 18,
+       "x86Insts": [
+         "push esi",
+         "push ebx",
+@@ -2514,7 +2518,8 @@
+         "xor eax,dword gs:[0x14]"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp w6, w10, [x8, #-8]!",
++        "str w10, [x8, #-4]!",
++        "str w6, [x8, #-4]!",
+         "sub w8, w8, #0xa4 (164)",
+         "ldr w6, [x8, #176]",
+         "add w10, w8, #0x18 (24)",
+diff --git a/unittests/InstructionCountCI/FlagM/x87-Oblivion.json b/unittests/InstructionCountCI/FlagM/x87-Oblivion.json
+index 52e8093..2b38113 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-Oblivion.json
++++ b/unittests/InstructionCountCI/FlagM/x87-Oblivion.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -17539,7 +17539,7 @@
+     },
+     "Block4": {
+       "x86InstructionCount": 2050,
+-      "ExpectedInstructionCount": 36,
++      "ExpectedInstructionCount": 37,
+       "x86Insts": [
+         "fldz",
+         "push 0x0",
+@@ -19602,7 +19602,8 @@
+         "movk w21, #0x100, lsl #16",
+         "str w21, [x8, #-4]!",
+         "mov w21, #0x37",
+-        "stp w7, w21, [x8, #-8]!",
++        "str w21, [x8, #-4]!",
++        "str w7, [x8, #-4]!",
+         "str x30, [sp, #-16]!",
+         "mov v0.16b, v2.16b",
+         "ldr x0, [x28, #1480]",
+diff --git a/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json b/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json
+index 96fa950..66a124e 100644
+--- a/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json
++++ b/unittests/InstructionCountCI/FlagM/x87-Psychonauts.json
+@@ -10,7 +10,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -21873,7 +21873,7 @@
+     },
+     "Block8": {
+       "x86InstructionCount": 231,
+-      "ExpectedInstructionCount": 1963,
++      "ExpectedInstructionCount": 1965,
+       "x86Insts": [
+         "fadd dword [esp + 0x40]",
+         "lea edx,[ecx + ecx*0x2]",
+@@ -24051,8 +24051,10 @@
+         "ldr x30, [sp], #16",
+         "fmov s8, s0",
+         "str s8, [x15, #12]",
+-        "ldp w11, w10, [x8], #8",
+-        "ldp w9, w6, [x8], #8",
++        "ldr w11, [x8], #4",
++        "ldr w10, [x8], #4",
++        "ldr w9, [x8], #4",
++        "ldr w6, [x8], #4",
+         "mvn w27, w8",
+         "adds w26, w8, #0x74 (116)",
+         "cfinv",
+@@ -24075,7 +24077,7 @@
+     },
+     "Block9": {
+       "x86InstructionCount": 222,
+-      "ExpectedInstructionCount": 1957,
++      "ExpectedInstructionCount": 1959,
+       "x86Insts": [
+         "fadd dword [esp + 0x40]",
+         "lea edx,[ecx + ecx*0x2]",
+@@ -26238,8 +26240,10 @@
+         "ldr x30, [sp], #16",
+         "fmov s8, s0",
+         "str s8, [x15, #12]",
+-        "ldp w11, w10, [x8], #8",
+-        "ldp w9, w6, [x8], #8",
++        "ldr w11, [x8], #4",
++        "ldr w10, [x8], #4",
++        "ldr w9, [x8], #4",
++        "ldr w6, [x8], #4",
+         "mvn w27, w8",
+         "adds w26, w8, #0x74 (116)",
+         "cfinv",
+diff --git a/unittests/InstructionCountCI/FlagM/x87.json b/unittests/InstructionCountCI/FlagM/x87.json
+index bf4bab2..800b54f 100644
+--- a/unittests/InstructionCountCI/FlagM/x87.json
++++ b/unittests/InstructionCountCI/FlagM/x87.json
+@@ -11,7 +11,7 @@
+       "CSSC",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json b/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
+index 113d9f6..0c72619 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-Crysis2Max-fmodel.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -2532,7 +2532,8 @@
+         "str s2, [x7, #832]",
+         "str s5, [x7, #960]",
+         "mov x8, x9",
+-        "ldp w9, w20, [x8], #8",
++        "ldr w9, [x8], #4",
++        "ldr w20, [x8], #4",
+         "ldrb w21, [x28, #1051]",
+         "ldrb w22, [x28, #1202]",
+         "mov w23, #0x8",
+@@ -2543,7 +2544,7 @@
+         "strb w21, [x28, #1202]"
+       ],
+       "x86InstructionCount": 809,
+-      "ExpectedInstructionCount": 1712
++      "ExpectedInstructionCount": 1713
+     }
+   }
+ }
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json b/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json
+index 65e8eb9..c034153 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-HalfLife.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -418,7 +418,7 @@
+     },
+     "Block4": {
+       "x86InstructionCount": 54,
+-      "ExpectedInstructionCount": 36,
++      "ExpectedInstructionCount": 38,
+       "x86Insts": [
+         "push ebp",
+         "push edi",
+@@ -476,8 +476,10 @@
+         "fld dword [esp + 0x2c]"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp w11, w9, [x8, #-8]!",
+-        "stp w6, w10, [x8, #-8]!",
++        "str w9, [x8, #-4]!",
++        "str w11, [x8, #-4]!",
++        "str w10, [x8, #-4]!",
++        "str w6, [x8, #-4]!",
+         "subs w26, w8, #0x4c (76)",
+         "mov x27, x8",
+         "mov x8, x26",
+@@ -661,7 +663,7 @@
+     },
+     "Block6": {
+       "x86InstructionCount": 39,
+-      "ExpectedInstructionCount": 90,
++      "ExpectedInstructionCount": 92,
+       "x86Insts": [
+         "push ebp",
+         "push edi",
+@@ -704,8 +706,10 @@
+         "fstp st1"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp w11, w9, [x8, #-8]!",
+-        "stp w6, w10, [x8, #-8]!",
++        "str w9, [x8, #-4]!",
++        "str w11, [x8, #-4]!",
++        "str w10, [x8, #-4]!",
++        "str w6, [x8, #-4]!",
+         "sub w8, w8, #0x4 (4)",
+         "ldr w7, [x8, #32]",
+         "ldr w6, [x8, #36]",
+@@ -1060,7 +1064,7 @@
+     },
+     "Block10": {
+       "x86InstructionCount": 125,
+-      "ExpectedInstructionCount": 17,
++      "ExpectedInstructionCount": 18,
+       "x86Insts": [
+         "push esi",
+         "push ebx",
+@@ -1189,7 +1193,8 @@
+         "xor eax,dword gs:[0x14]"
+       ],
+       "ExpectedArm64ASM": [
+-        "stp w6, w10, [x8, #-8]!",
++        "str w10, [x8, #-4]!",
++        "str w6, [x8, #-4]!",
+         "sub w8, w8, #0xa4 (164)",
+         "ldr w6, [x8, #176]",
+         "add w10, w8, #0x18 (24)",
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json b/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json
+index 305568a..7f5b0dd 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-Oblivion.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -5823,7 +5823,7 @@
+     },
+     "Block4": {
+       "x86InstructionCount": 2050,
+-      "ExpectedInstructionCount": 30,
++      "ExpectedInstructionCount": 31,
+       "x86Insts": [
+         "fldz",
+         "push 0x0",
+@@ -7886,7 +7886,8 @@
+         "movk w21, #0x100, lsl #16",
+         "str w21, [x8, #-4]!",
+         "mov w21, #0x37",
+-        "stp w7, w21, [x8, #-8]!",
++        "str w21, [x8, #-4]!",
++        "str w7, [x8, #-4]!",
+         "fcvt s2, d2",
+         "str s2, [x8]",
+         "str w20, [x8, #-4]!",
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json b/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json
+index 9eec1c8..76440e8 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64-Psychonauts.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Block1": {
+@@ -7524,7 +7524,7 @@
+     },
+     "Block8": {
+       "x86InstructionCount": 231,
+-      "ExpectedInstructionCount": 497,
++      "ExpectedInstructionCount": 499,
+       "x86Insts": [
+         "fadd dword [esp + 0x40]",
+         "lea edx,[ecx + ecx*0x2]",
+@@ -8236,8 +8236,10 @@
+         "add w15, w4, w11, lsl #2",
+         "fcvt s8, d4",
+         "str s8, [x15, #12]",
+-        "ldp w11, w10, [x8], #8",
+-        "ldp w9, w6, [x8], #8",
++        "ldr w11, [x8], #4",
++        "ldr w10, [x8], #4",
++        "ldr w9, [x8], #4",
++        "ldr w6, [x8], #4",
+         "mvn w27, w8",
+         "adds w26, w8, #0x74 (116)",
+         "cfinv",
+@@ -8260,7 +8262,7 @@
+     },
+     "Block9": {
+       "x86InstructionCount": 222,
+-      "ExpectedInstructionCount": 494,
++      "ExpectedInstructionCount": 496,
+       "x86Insts": [
+         "fadd dword [esp + 0x40]",
+         "lea edx,[ecx + ecx*0x2]",
+@@ -8960,8 +8962,10 @@
+         "add w15, w4, w11, lsl #2",
+         "fcvt s8, d4",
+         "str s8, [x15, #12]",
+-        "ldp w11, w10, [x8], #8",
+-        "ldp w9, w6, [x8], #8",
++        "ldr w11, [x8], #4",
++        "ldr w10, [x8], #4",
++        "ldr w9, [x8], #4",
++        "ldr w6, [x8], #4",
+         "mvn w27, w8",
+         "adds w26, w8, #0x74 (116)",
+         "cfinv",
+diff --git a/unittests/InstructionCountCI/FlagM/x87_f64.json b/unittests/InstructionCountCI/FlagM/x87_f64.json
+index 4f4f130..be40a56 100644
+--- a/unittests/InstructionCountCI/FlagM/x87_f64.json
++++ b/unittests/InstructionCountCI/FlagM/x87_f64.json
+@@ -13,7 +13,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/H0F38.json b/unittests/InstructionCountCI/H0F38.json
+index 5ca0f82..223877d 100644
+--- a/unittests/InstructionCountCI/H0F38.json
++++ b/unittests/InstructionCountCI/H0F38.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "CRYPTO"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "pshufb mm0, mm1": {
+diff --git a/unittests/InstructionCountCI/H0F3A.json b/unittests/InstructionCountCI/H0F3A.json
+index 93d704d..46a3339 100644
+--- a/unittests/InstructionCountCI/H0F3A.json
++++ b/unittests/InstructionCountCI/H0F3A.json
+@@ -8,7 +8,7 @@
+       "AFP",
+       "CRYPTO"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "SSE4.2 string instructions are skipped here.",
+diff --git a/unittests/InstructionCountCI/H0F3A_SVE128.json b/unittests/InstructionCountCI/H0F3A_SVE128.json
+index 38c55ff..74faf3d 100644
+--- a/unittests/InstructionCountCI/H0F3A_SVE128.json
++++ b/unittests/InstructionCountCI/H0F3A_SVE128.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "dpps xmm0, xmm1, 00000000b": {
+diff --git a/unittests/InstructionCountCI/MOPS/Primary.json b/unittests/InstructionCountCI/MOPS/Primary.json
+index 082d95a..c18fb4b 100644
+--- a/unittests/InstructionCountCI/MOPS/Primary.json
++++ b/unittests/InstructionCountCI/MOPS/Primary.json
+@@ -11,7 +11,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "rep movsb": {
+diff --git a/unittests/InstructionCountCI/Primary.json b/unittests/InstructionCountCI/Primary.json
+index 9d661fa..6169e78 100644
+--- a/unittests/InstructionCountCI/Primary.json
++++ b/unittests/InstructionCountCI/Primary.json
+@@ -10,7 +10,7 @@
+       "FLAGM2",
+       "MOPS"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "add bl, cl": {
+diff --git a/unittests/InstructionCountCI/PrimaryGroup.json b/unittests/InstructionCountCI/PrimaryGroup.json
+index 3a66e09..d1a5e81 100644
+--- a/unittests/InstructionCountCI/PrimaryGroup.json
++++ b/unittests/InstructionCountCI/PrimaryGroup.json
+@@ -9,7 +9,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "Instructions in this table that are marked optimal don't have their flag calculation part of this assumption",
+diff --git a/unittests/InstructionCountCI/Primary_32Bit.json b/unittests/InstructionCountCI/Primary_32Bit.json
+index 93d7ebf..e4b8a22 100644
+--- a/unittests/InstructionCountCI/Primary_32Bit.json
++++ b/unittests/InstructionCountCI/Primary_32Bit.json
+@@ -9,7 +9,7 @@
+       "FlagM",
+       "FlagM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "push es": {
+diff --git a/unittests/InstructionCountCI/RPRES/DDD.json b/unittests/InstructionCountCI/RPRES/DDD.json
+index 015be0d..17a83b7 100644
+--- a/unittests/InstructionCountCI/RPRES/DDD.json
++++ b/unittests/InstructionCountCI/RPRES/DDD.json
+@@ -9,7 +9,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "pfrcpv mm0, mm1": {
+diff --git a/unittests/InstructionCountCI/RPRES/Secondary.json b/unittests/InstructionCountCI/RPRES/Secondary.json
+index 0013dc8..cb52367 100644
+--- a/unittests/InstructionCountCI/RPRES/Secondary.json
++++ b/unittests/InstructionCountCI/RPRES/Secondary.json
+@@ -9,7 +9,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "rsqrtps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json b/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json
+index da95461..ee5ba6c 100644
+--- a/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json
++++ b/unittests/InstructionCountCI/RPRES/Secondary_REP_AFP.json
+@@ -9,7 +9,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "rsqrtss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json b/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json
+index 0459810..3073ac5 100644
+--- a/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json
++++ b/unittests/InstructionCountCI/RPRES/VEX_map1_AFP.json
+@@ -8,7 +8,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vrsqrtps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Repeat.json b/unittests/InstructionCountCI/Repeat.json
+index 6354fd9..0f7e2f0 100644
+--- a/unittests/InstructionCountCI/Repeat.json
++++ b/unittests/InstructionCountCI/Repeat.json
+@@ -6,7 +6,7 @@
+       "SVE128",
+       "SVE256"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {}
+ }
+diff --git a/unittests/InstructionCountCI/SSE42_Strings.json b/unittests/InstructionCountCI/SSE42_Strings.json
+index 3a28f1a..6874506 100644
+--- a/unittests/InstructionCountCI/SSE42_Strings.json
++++ b/unittests/InstructionCountCI/SSE42_Strings.json
+@@ -33,7 +33,7 @@
+       "      - 1b: ECX = MSB",
+       "[7]   - Reserved"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "pcmpestrm xmm0, xmm1, 0_0_00_00_00b": {
+diff --git a/unittests/InstructionCountCI/Secondary.json b/unittests/InstructionCountCI/Secondary.json
+index c5594fd..23ca4bd 100644
+--- a/unittests/InstructionCountCI/Secondary.json
++++ b/unittests/InstructionCountCI/Secondary.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Comment": [
+     "MMX instructions are defined as optimal without SRA being used for these instructions.",
+diff --git a/unittests/InstructionCountCI/SecondaryGroup.json b/unittests/InstructionCountCI/SecondaryGroup.json
+index 740c86f..86df5a5 100644
+--- a/unittests/InstructionCountCI/SecondaryGroup.json
++++ b/unittests/InstructionCountCI/SecondaryGroup.json
+@@ -12,7 +12,7 @@
+       "FLAGM2",
+       "TPIDRRO"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "sgdt [rax]": {
+diff --git a/unittests/InstructionCountCI/SecondaryModRM.json b/unittests/InstructionCountCI/SecondaryModRM.json
+index f086040..31ce352 100644
+--- a/unittests/InstructionCountCI/SecondaryModRM.json
++++ b/unittests/InstructionCountCI/SecondaryModRM.json
+@@ -11,7 +11,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "xgetbv": {
+diff --git a/unittests/InstructionCountCI/Secondary_32Bit.json b/unittests/InstructionCountCI/Secondary_32Bit.json
+index d85e55e..2611f58 100644
+--- a/unittests/InstructionCountCI/Secondary_32Bit.json
++++ b/unittests/InstructionCountCI/Secondary_32Bit.json
+@@ -7,7 +7,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "push fs": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize.json b/unittests/InstructionCountCI/Secondary_OpSize.json
+index ce8c80f..96637bb 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "movupd xmm0, xmm0": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json b/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json
+index 3f45aea..60f7c96 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize_FCMA.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "addsubpd xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json b/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json
+index 03cea86..3176df1 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize_SVE128.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "psrlw xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json b/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json
+index 7025664..859e84d 100644
+--- a/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json
++++ b/unittests/InstructionCountCI/Secondary_OpSize_SVE256.json
+@@ -7,7 +7,7 @@
+       "AFP"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "pmulhuw xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REP.json b/unittests/InstructionCountCI/Secondary_REP.json
+index 1273a08..96c87f1 100644
+--- a/unittests/InstructionCountCI/Secondary_REP.json
++++ b/unittests/InstructionCountCI/Secondary_REP.json
+@@ -12,7 +12,7 @@
+       "FRINTTS",
+       "CSSC"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "movss xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REPNE.json b/unittests/InstructionCountCI/Secondary_REPNE.json
+index ef37644..b2478dc 100644
+--- a/unittests/InstructionCountCI/Secondary_REPNE.json
++++ b/unittests/InstructionCountCI/Secondary_REPNE.json
+@@ -10,7 +10,7 @@
+       "FCMA",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "movsd xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json b/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json
+index a6a9685..d5fb8b2 100644
+--- a/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json
++++ b/unittests/InstructionCountCI/Secondary_REPNE_FCMA.json
+@@ -9,7 +9,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "addsubps xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json b/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json
+index 64101f3..4d42f32 100644
+--- a/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json
++++ b/unittests/InstructionCountCI/Secondary_REPNE_SVE128.json
+@@ -10,7 +10,7 @@
+       "FCMA",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvtpd2dq xmm0, xmm1": {
+diff --git a/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json b/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json
+index e26e697..b0a4e98 100644
+--- a/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json
++++ b/unittests/InstructionCountCI/Secondary_REP_FRINTTS.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "cvttss2si eax, xmm0": {
+diff --git a/unittests/InstructionCountCI/Secondary_SVE128.json b/unittests/InstructionCountCI/Secondary_SVE128.json
+index 10006d9..eeebe32 100644
+--- a/unittests/InstructionCountCI/Secondary_SVE128.json
++++ b/unittests/InstructionCountCI/Secondary_SVE128.json
+@@ -8,7 +8,7 @@
+       "SVE256",
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "movmskps eax, xmm0": {
+diff --git a/unittests/InstructionCountCI/VEX_map1.json b/unittests/InstructionCountCI/VEX_map1.json
+index e089616..1f4ae91 100644
+--- a/unittests/InstructionCountCI/VEX_map1.json
++++ b/unittests/InstructionCountCI/VEX_map1.json
+@@ -13,7 +13,7 @@
+       "FLAGM2",
+       "FRINTTS"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vmovups xmm0, xmm0": {
+diff --git a/unittests/InstructionCountCI/VEX_map1_FCMA.json b/unittests/InstructionCountCI/VEX_map1_FCMA.json
+index 3847071..3c471b4 100644
+--- a/unittests/InstructionCountCI/VEX_map1_FCMA.json
++++ b/unittests/InstructionCountCI/VEX_map1_FCMA.json
+@@ -8,7 +8,7 @@
+       "FCMA"
+     ],
+     "DisabledHostFeatures": [],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vaddsubpd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map1_FRINTTS.json b/unittests/InstructionCountCI/VEX_map1_FRINTTS.json
+index 7e893c6..8e43ba9 100644
+--- a/unittests/InstructionCountCI/VEX_map1_FRINTTS.json
++++ b/unittests/InstructionCountCI/VEX_map1_FRINTTS.json
+@@ -13,7 +13,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vcvttss2si eax, xmm0": {
+diff --git a/unittests/InstructionCountCI/VEX_map2.json b/unittests/InstructionCountCI/VEX_map2.json
+index 6f74c11..e4e2e4b 100644
+--- a/unittests/InstructionCountCI/VEX_map2.json
++++ b/unittests/InstructionCountCI/VEX_map2.json
+@@ -14,7 +14,7 @@
+       "I8MM",
+       "DOTPROD"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpshufb xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map2_DOTPROD.json b/unittests/InstructionCountCI/VEX_map2_DOTPROD.json
+index e5c2dd2..6e8549d 100644
+--- a/unittests/InstructionCountCI/VEX_map2_DOTPROD.json
++++ b/unittests/InstructionCountCI/VEX_map2_DOTPROD.json
+@@ -13,7 +13,7 @@
+       "SVEBITPERM",
+       "I8MM"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map2_I8MM.json b/unittests/InstructionCountCI/VEX_map2_I8MM.json
+index 2d625e9..e34fa26 100644
+--- a/unittests/InstructionCountCI/VEX_map2_I8MM.json
++++ b/unittests/InstructionCountCI/VEX_map2_I8MM.json
+@@ -12,7 +12,7 @@
+       "FLAGM2",
+       "SVEBITPERM"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpdpbusd xmm0, xmm1, xmm2": {
+diff --git a/unittests/InstructionCountCI/VEX_map2_svebitperm.json b/unittests/InstructionCountCI/VEX_map2_svebitperm.json
+index 52998bc..339e27d 100644
+--- a/unittests/InstructionCountCI/VEX_map2_svebitperm.json
++++ b/unittests/InstructionCountCI/VEX_map2_svebitperm.json
+@@ -11,7 +11,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "pext eax, ebx, ecx": {
+diff --git a/unittests/InstructionCountCI/VEX_map3.json b/unittests/InstructionCountCI/VEX_map3.json
+index a9d8dea..346f318 100644
+--- a/unittests/InstructionCountCI/VEX_map3.json
++++ b/unittests/InstructionCountCI/VEX_map3.json
+@@ -8,7 +8,7 @@
+     "DisabledHostFeatures": [
+       "AFP"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpermq ymm0, ymm1, 1": {
+diff --git a/unittests/InstructionCountCI/VEX_map_group.json b/unittests/InstructionCountCI/VEX_map_group.json
+index 129dd63..409b999 100644
+--- a/unittests/InstructionCountCI/VEX_map_group.json
++++ b/unittests/InstructionCountCI/VEX_map_group.json
+@@ -9,7 +9,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "vpsrlw xmm0, xmm1, 0": {
+diff --git a/unittests/InstructionCountCI/X87ldst-SVE.json b/unittests/InstructionCountCI/X87ldst-SVE.json
+index f8ee15c..0941cb2 100644
+--- a/unittests/InstructionCountCI/X87ldst-SVE.json
++++ b/unittests/InstructionCountCI/X87ldst-SVE.json
+@@ -11,7 +11,7 @@
+       "FLAGM2",
+       "RPRES"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "fstp tword [rax]": {
+diff --git a/unittests/InstructionCountCI/x87.json b/unittests/InstructionCountCI/x87.json
+index 4d77d6c..0211313 100644
+--- a/unittests/InstructionCountCI/x87.json
++++ b/unittests/InstructionCountCI/x87.json
+@@ -10,7 +10,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/x87_32Bit.json b/unittests/InstructionCountCI/x87_32Bit.json
+index f89891e..dc2661b 100644
+--- a/unittests/InstructionCountCI/x87_32Bit.json
++++ b/unittests/InstructionCountCI/x87_32Bit.json
+@@ -10,7 +10,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "Multiple fld/fst": {
+diff --git a/unittests/InstructionCountCI/x87_f64.json b/unittests/InstructionCountCI/x87_f64.json
+index 59ed4cf..2b409d0 100644
+--- a/unittests/InstructionCountCI/x87_f64.json
++++ b/unittests/InstructionCountCI/x87_f64.json
+@@ -12,7 +12,7 @@
+       "FLAGM",
+       "FLAGM2"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "fadd dword [rax]": {
+diff --git a/unittests/InstructionCountCI/x87_f64_32Bit.json b/unittests/InstructionCountCI/x87_f64_32Bit.json
+index c274a10..f609ad6 100644
+--- a/unittests/InstructionCountCI/x87_f64_32Bit.json
++++ b/unittests/InstructionCountCI/x87_f64_32Bit.json
+@@ -15,7 +15,7 @@
+       "SVE256",
+       "CSSC"
+     ],
+-    "BinaryCacheVersion": 33067
++    "BinaryCacheVersion": 33579
+   },
+   "Instructions": {
+     "fstp dword [ebx*4+0x204a20]": {

@@ -1,0 +1,477 @@
+From 0a64cc77b1fbaaa4494f55051c2684c42e64346e Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:20:25 +0100
+Subject: [PATCH] Dispatcher/SignalDelegator: fix SMC single-step fault check,
+ dispatch-exit SP/RIP, and pause SRA/resume
+
+---
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 138 +++++++++++-------
+ .../Interface/Core/Dispatcher/Dispatcher.h    |  10 ++
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |   4 +-
+ .../include/FEXCore/Core/SignalDelegator.h    |  10 ++
+ .../LinuxSyscalls/SignalDelegator.cpp         |  49 +++++--
+ .../LinuxSyscalls/SignalDelegator.h           |  23 ++-
+ .../SignalDelegator/GuestFramesManagement.cpp |   9 +-
+ 7 files changed, 169 insertions(+), 74 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 141dc19..376ad8d 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -98,6 +98,11 @@ void Dispatcher::EmitDispatcher() {
+ #ifndef _WIN32
+   {
+     // Re-armed by rt_sigreturn when more deferred signals or a deferred pause remain pending.
++    // Skip the interrupt check when ENTRY_FILL_SRA_SINGLE_INST_REG != 0 (SMC single-step retry)
++    // so a queued deferred signal cannot fault here and drop the single-step request.
++    ARMEmitter::ForwardLabel l_SkipInterruptCheck;
++    (void)cbnz(ARMEmitter::Size::i32Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, &l_SkipInterruptCheck);
++    AbsoluteLoopTopFillSRAInterruptFault = GetCursorAddress<uint64_t>();
+     constexpr size_t InterruptPageOffset =
+       offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+     if constexpr (InterruptPageOffset <= 32760) {
+@@ -105,6 +110,7 @@ void Dispatcher::EmitDispatcher() {
+     } else {
+       str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
+     }
++    (void)Bind(&l_SkipInterruptCheck);
+   }
+ #endif
+ 
+@@ -256,6 +262,7 @@ void Dispatcher::EmitDispatcher() {
+       }
+     }
+   }
++  AbsoluteLoopTopAddressEnd = GetCursorAddress<uint64_t>();
+ 
+   {
+     ThreadStopHandlerAddressSpillSRA = GetCursorAddress<uint64_t>();
+@@ -322,27 +329,28 @@ void Dispatcher::EmitDispatcher() {
+ 
+   {
+     ExitFunctionLinkerAddress = GetCursorAddress<uint64_t>();
+-    EmitSignalGuardedRegion([&]() {
+-      SpillStaticRegs(TMP1);
+-
+-      mov(ARMEmitter::XReg::x0, STATE);
+-      mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
++    EmitSignalGuardEnter();
++    SpillStaticRegs(TMP1);
+ 
+-      ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionLink));
+-      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+-        GenerateIndirectRuntimeCall<uintptr_t, void*, void*>(ARMEmitter::Reg::r2);
+-      } else {
+-        blr(ARMEmitter::Reg::r2);
+-      }
++    mov(ARMEmitter::XReg::x0, STATE);
++    mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
+ 
+-      if (!TMP_ABIARGS) {
+-        mov(TMP1, ARMEmitter::XReg::x0);
+-      }
++    ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionLink));
++    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++      GenerateIndirectRuntimeCall<uintptr_t, void*, void*>(ARMEmitter::Reg::r2);
++    } else {
++      blr(ARMEmitter::Reg::r2);
++    }
+ 
+-      FillStaticRegs();
+-    });
++    if (!TMP_ABIARGS) {
++      mov(TMP1, ARMEmitter::XReg::x0);
++    }
+ 
++    FillStaticRegs();
++    ExitFunctionLinkerFaultAddress = GetCursorAddress<uint64_t>();
++    (void)EmitSignalGuardExit();
+     br(TMP1);
++    ExitFunctionLinkerFaultEnd = GetCursorAddress<uint64_t>();
+   }
+ 
+   // Need to create the block
+@@ -441,42 +449,7 @@ void Dispatcher::EmitDispatcher() {
+     } else
+ #endif
+     {
+-      EmitSignalGuardedRegion([&]() {
+-        SpillStaticRegs(TMP1);
+-
+-        if (!TMP_ABIARGS) {
+-          mov(ARMEmitter::XReg::x2, RipReg);
+-        }
+-
+-        ldr(ARMEmitter::XReg::x0, &l_CTX);
+-        mov(ARMEmitter::XReg::x1, STATE);
+-        // x2 contains guest RIP
+-        mov(ARMEmitter::XReg::x3, 0);
+-        ldr(ARMEmitter::XReg::x4, &l_CompileBlock);
+-
+-        if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+-          GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r4);
+-        } else {
+-          blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP, MaxInst }
+-        }
+-
+-        // Result is now in x0
+-        if (!TMP_ABIARGS) {
+-          mov(TMP1, ARMEmitter::XReg::x0);
+-        }
+-
+-        FillStaticRegs();
+-      });
+-
+-      // Jump to the compiled block
+-      br(TMP1);
+-    }
+-  }
+-
+-  {
+-    (void)Bind(&CompileSingleStep);
+-
+-    EmitSignalGuardedRegion([&]() {
++      EmitSignalGuardEnter();
+       SpillStaticRegs(TMP1);
+ 
+       if (!TMP_ABIARGS) {
+@@ -486,12 +459,13 @@ void Dispatcher::EmitDispatcher() {
+       ldr(ARMEmitter::XReg::x0, &l_CTX);
+       mov(ARMEmitter::XReg::x1, STATE);
+       // x2 contains guest RIP
+-      ldr(ARMEmitter::XReg::x4, &l_CompileSingleStep);
++      mov(ARMEmitter::XReg::x3, 0);
++      ldr(ARMEmitter::XReg::x4, &l_CompileBlock);
+ 
+       if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+-        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
++        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r4);
+       } else {
+-        blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
++        blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP, MaxInst }
+       }
+ 
+       // Result is now in x0
+@@ -500,10 +474,48 @@ void Dispatcher::EmitDispatcher() {
+       }
+ 
+       FillStaticRegs();
+-    });
++      FastLookupInterruptFaultAddress = GetCursorAddress<uint64_t>();
++      (void)EmitSignalGuardExit();
++
++      // Jump to the compiled block
++      br(TMP1);
++      FastLookupInterruptFaultEnd = GetCursorAddress<uint64_t>();
++    }
++  }
++
++  {
++    (void)Bind(&CompileSingleStep);
++
++    EmitSignalGuardEnter();
++    SpillStaticRegs(TMP1);
++
++    if (!TMP_ABIARGS) {
++      mov(ARMEmitter::XReg::x2, RipReg);
++    }
++
++    ldr(ARMEmitter::XReg::x0, &l_CTX);
++    mov(ARMEmitter::XReg::x1, STATE);
++    // x2 contains guest RIP
++    ldr(ARMEmitter::XReg::x4, &l_CompileSingleStep);
++
++    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++      GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
++    } else {
++      blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
++    }
++
++    // Result is now in x0
++    if (!TMP_ABIARGS) {
++      mov(TMP1, ARMEmitter::XReg::x0);
++    }
++
++    FillStaticRegs();
++    CompileSingleStepFaultAddress = GetCursorAddress<uint64_t>();
++    (void)EmitSignalGuardExit();
+ 
+     // Jump to the compiled block
+     br(TMP1);
++    CompileSingleStepFaultEnd = GetCursorAddress<uint64_t>();
+   }
+ 
+   {
+@@ -692,6 +704,7 @@ void Dispatcher::EmitDispatcher() {
+     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+ 
+     {
++      PostSyscallL1LookupAddress = GetCursorAddress<uint64_t>();
+       // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+       // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+       ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+@@ -708,6 +721,7 @@ void Dispatcher::EmitDispatcher() {
+       sub(TMP1, TMP1, TMP3);
+       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+       br(TMP2);
++      PostSyscallL1LookupEnd = GetCursorAddress<uint64_t>();
+     }
+   }
+ 
+@@ -733,6 +747,7 @@ void Dispatcher::EmitDispatcher() {
+     (void)b(&LoopTop);
+   }
+ 
++  DispatcherF64HelpersBegin = GetCursorAddress<uint64_t>();
+   EmitF64Sin();
+   EmitF64Cos();
+   EmitF64Tan();
+@@ -745,6 +760,7 @@ void Dispatcher::EmitDispatcher() {
+   EmitF64Log2Constants(Log2C);
+   EmitF64FPREM();
+   EmitF64FPREM1();
++  DispatcherF64HelpersEnd = GetCursorAddress<uint64_t>();
+ 
+   // Interpreter fallbacks
+   {
+@@ -2879,6 +2895,16 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
+     .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
+     .FastLookupInterruptFaultEnd = FastLookupInterruptFaultEnd,
+     .FastLookupMissBranchAddress = FastLookupMissBranchAddress,
++    .AbsoluteLoopTopAddressEnd = AbsoluteLoopTopAddressEnd,
++    .AbsoluteLoopTopFillSRAInterruptFault = AbsoluteLoopTopFillSRAInterruptFault,
++    .ExitFunctionLinkerFaultAddress = ExitFunctionLinkerFaultAddress,
++    .ExitFunctionLinkerFaultEnd = ExitFunctionLinkerFaultEnd,
++    .CompileSingleStepFaultAddress = CompileSingleStepFaultAddress,
++    .CompileSingleStepFaultEnd = CompileSingleStepFaultEnd,
++    .PostSyscallL1LookupAddress = PostSyscallL1LookupAddress,
++    .PostSyscallL1LookupEnd = PostSyscallL1LookupEnd,
++    .DispatcherF64HelpersBegin = DispatcherF64HelpersBegin,
++    .DispatcherF64HelpersEnd = DispatcherF64HelpersEnd,
+ 
+     // SRA information.
+     .SRAGPRCount = GPRCount,
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 0221664..cd9c766 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -93,6 +93,16 @@ private:
+   uint64_t FastLookupInterruptFaultAddress {};
+   uint64_t FastLookupInterruptFaultEnd {};
+   uint64_t FastLookupMissBranchAddress {};
++  uint64_t AbsoluteLoopTopAddressEnd {};
++  uint64_t AbsoluteLoopTopFillSRAInterruptFault {};
++  uint64_t ExitFunctionLinkerFaultAddress {};
++  uint64_t ExitFunctionLinkerFaultEnd {};
++  uint64_t CompileSingleStepFaultAddress {};
++  uint64_t CompileSingleStepFaultEnd {};
++  uint64_t PostSyscallL1LookupAddress {};
++  uint64_t PostSyscallL1LookupEnd {};
++  uint64_t DispatcherF64HelpersBegin {};
++  uint64_t DispatcherF64HelpersEnd {};
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 94b642c..6491236 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -542,10 +542,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+   uintptr_t HostCode {};
+   auto GuestRip = Record->GuestRIP;
++  // Publish target GuestRIP into Frame->State.rip so any deferred signal or pause at
++  // ExitFunctionLinker's guard exit resumes at the target block rather than the caller RIP.
++  Frame->State.rip = GuestRip;
+ 
+   if (TFSet) {
+     // If TF is set, the cache must be skipped as different code needs to be generated.
+-    Frame->State.rip = GuestRip;
+     return Frame->Pointers.DispatcherLoopTop;
+   }
+ 
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index 8113cc2..ddebe69 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -51,6 +51,16 @@ struct SignalDelegatorConfig {
+   uint64_t FastLookupInterruptFaultAddress {};
+   uint64_t FastLookupInterruptFaultEnd {};
+   uint64_t FastLookupMissBranchAddress {};
++  uint64_t AbsoluteLoopTopAddressEnd {};
++  uint64_t AbsoluteLoopTopFillSRAInterruptFault {};
++  uint64_t ExitFunctionLinkerFaultAddress {};
++  uint64_t ExitFunctionLinkerFaultEnd {};
++  uint64_t CompileSingleStepFaultAddress {};
++  uint64_t CompileSingleStepFaultEnd {};
++  uint64_t PostSyscallL1LookupAddress {};
++  uint64_t PostSyscallL1LookupEnd {};
++  uint64_t DispatcherF64HelpersBegin {};
++  uint64_t DispatcherF64HelpersEnd {};
+ 
+   // SRA information.
+   uint16_t SRAGPRCount;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index d0d2f3f..313264c 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -346,6 +346,15 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
+   // Reset the guest state
+   memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
+ 
++  if (Type == RestoreType::TYPE_PAUSE &&
++      (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
++    // Pause was taken in a live-SRA dispatch exit / lookup loop where TMP1/TMP2/TMP4 may hold a
++    // pre-pause HostPtr invalidated while paused. Re-enter via AbsoluteLoopTopAddressFillSRA.
++    ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
++    ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
++    ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Thread->CurrentFrame));
++  }
++
+   if (Context->UContextLocation) {
+     auto Frame = Thread->CurrentFrame;
+ 
+@@ -401,8 +410,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+   }
+ 
+   const uint64_t EntryPC = ArchHelpers::Context::GetPc(ucontext);
+-  const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC);
+-  const bool FromDispatchEntry = (EntryPC == Config.AbsoluteLoopTopAddressFillSRA);
++  const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC) || IsAddressInLiveDispatcherLoop(EntryPC);
++  const bool FromDispatchEntry = IsAddressInFillSRADispatchEntry(EntryPC);
+   if (FromFastLookupExit) {
+     // Faulted or trapped in Dispatcher's fast L3 lookup exit ([l_Done, br) or l_Miss trailing b(&l_Done)).
+     // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
+@@ -642,21 +651,37 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+   auto Frame = Thread->CurrentFrame;
+ 
+   if (SignalReason == SignalEvent::Pause || SignalReason == SignalEvent::Stop) {
+-    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+-    const bool InJITOrFastExit = CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC);
+-    if (!InJITOrFastExit && Frame->State.DeferredSignalRefCount.Load() != 0) {
+-      // Thread is inside a deferred-signal C++/lookup section: defer the pause/stop to the fault check on exit
+-      // so we never clobber locks or half-spilled SRA state.
++    if (Frame->State.DeferredSignalRefCount.Load() != 0) {
++      // Thread is inside a deferred-signal C++/lookup section (including FastLookupMissBranchAddress
++      // or EmitSignalGuardExit before the InterruptFaultPage write): defer the pause/stop to the fault
++      // check on exit so we never clobber locks or half-spilled SRA state.
+       ThreadObject->SignalInfo.DeferredPauseEvent.store(SignalReason, std::memory_order_release);
+       ThreadObject->SignalReason.store(SignalEvent::Nothing);
+       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
+       return true;
+     }
+ 
++    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
++    const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, OldPC);
++    const bool InLiveDispatch = IsAddressInFastLookupExit(OldPC) || IsAddressInLiveDispatcherLoop(OldPC);
++    const bool InF64Helper = IsAddressInDispatcherF64Helpers(OldPC);
++    const bool NeedSpillSRA = InJIT || InLiveDispatch || InF64Helper;
++
+     if (SignalReason == SignalEvent::Pause) {
+-      StoreThreadState(Thread, Signal, ucontext);
++      if (InLiveDispatch) {
++        // Spill live SRA into Frame->State before StoreThreadState captures GuestState, preserving
++        // Frame->State.rip (Dispatcher already holds the target guest RIP).
++        SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
++#ifdef ARCHITECTURE_arm64
++        Frame->State.callret_sp = ArchHelpers::Context::GetArmReg(ucontext, 25);
++#endif
++      }
++      auto* ContextBackup = StoreThreadState(Thread, Signal, ucontext);
++      if (InLiveDispatch) {
++        ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT;
++      }
+       ArchHelpers::Context::SetPc(ucontext,
+-                                  InJITOrFastExit ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);
++                                  NeedSpillSRA ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);
+       ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+       ++Thread->CurrentFrame->SignalHandlerRefCounter;
+       ThreadObject->SignalReason.store(SignalEvent::Nothing);
+@@ -666,7 +691,8 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+     // SignalEvent::Stop: abandon execution safely to the dispatcher stop handler.
+     ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
+     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
+-    ArchHelpers::Context::SetPc(ucontext, InJITOrFastExit ? Config.ThreadStopHandlerAddressSpillSRA : Config.ThreadStopHandlerAddress);
++    ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
++    ArchHelpers::Context::SetPc(ucontext, NeedSpillSRA ? Config.ThreadStopHandlerAddressSpillSRA : Config.ThreadStopHandlerAddress);
+     if (ThreadObject->ThreadSleeping) {
+       FEX::HLE::_SyscallHandler->TM.IncrementIdleRefCount();
+     }
+@@ -807,9 +833,6 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       const auto PendingPause =
+         ThreadObject->SignalInfo.DeferredPauseEvent.exchange(SignalEvent::Nothing, std::memory_order_acq_rel);
+       if (PendingPause != SignalEvent::Nothing) {
+-        if (!ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
+-          mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
+-        }
+         ThreadObject->SignalReason.store(PendingPause);
+         HandleSignalPause(Thread, SIGNAL_FOR_PAUSE, Info, UContext);
+         return;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 3b79fe5..a8f0460 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -250,7 +250,28 @@ private:
+     return (Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
+             Address < Config.FastLookupInterruptFaultEnd) ||
+            (Config.FastLookupMissBranchAddress && Address >= Config.FastLookupMissBranchAddress &&
+-            Address < Config.FastLookupMissBranchAddress + 4);
++            Address < Config.FastLookupMissBranchAddress + 4) ||
++           (Config.ExitFunctionLinkerFaultAddress && Address >= Config.ExitFunctionLinkerFaultAddress &&
++            Address < Config.ExitFunctionLinkerFaultEnd) ||
++           (Config.CompileSingleStepFaultAddress && Address >= Config.CompileSingleStepFaultAddress &&
++            Address < Config.CompileSingleStepFaultEnd);
++  }
++
++  bool IsAddressInLiveDispatcherLoop(uint64_t Address) const {
++    return (Config.AbsoluteLoopTopAddressEnd && Address >= Config.AbsoluteLoopTopAddress &&
++            Address < Config.AbsoluteLoopTopAddressEnd) ||
++           (Config.PostSyscallL1LookupEnd && Address >= Config.PostSyscallL1LookupAddress &&
++            Address < Config.PostSyscallL1LookupEnd);
++  }
++
++  bool IsAddressInFillSRADispatchEntry(uint64_t Address) const {
++    return Address == Config.AbsoluteLoopTopAddressFillSRA ||
++           (Config.AbsoluteLoopTopFillSRAInterruptFault && Address == Config.AbsoluteLoopTopFillSRAInterruptFault);
++  }
++
++  bool IsAddressInDispatcherF64Helpers(uint64_t Address) const {
++    return Config.DispatcherF64HelpersBegin && Address >= Config.DispatcherF64HelpersBegin &&
++           Address < Config.DispatcherF64HelpersEnd;
+   }
+ 
+   /*
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index 2de7493..6014a98 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -185,7 +185,8 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+     // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
+     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+     // and the host stack overflows after a few thousand signals.
+-    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
++    if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
+       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+     }
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+@@ -270,7 +271,8 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+     // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
+     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+     // and the host stack overflows after a few thousand signals.
+-    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
++    if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
+       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+     }
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+@@ -357,7 +359,8 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
+     // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
+     // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+     // and the host stack overflows after a few thousand signals.
+-    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
++    if (!(Context->Flags & (ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT |
++                            ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT))) {
+       ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+     }
+     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);

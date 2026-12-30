@@ -1,0 +1,234 @@
+From 229ad20b34281bfcf4e6f440486df9f688d04539 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:07:25 +0100
+Subject: [PATCH] IR/DFE: classify OP_TESTZ and expand FoldBranch patterns
+
+- Add OP_TESTZ alongside OP_TESTNZ in ClassifyConst (Write = FLAG_NZCV,
+  CanEliminate = true) so loop backedge re-processing eliminates dead OP_TESTZ
+  and clears FLAG_NZCV accurately.
+- Extend DeadFlagCalculationElimination::FoldBranch:
+  - Pattern A: treat OP_SUBNZCV(..., 0) with CondClass::UGT as NEQ and ULE
+    as EQ, supporting both >=32-bit cbz/cbnz and single-use single-bit
+    OP_AND peeling into tbz/tbnz.
+  - Pattern B: peel OP_CARRYINVERT before OP_TESTNZ/OP_TESTZ for UGT/ULE
+    (rewriting to NEQ/EQ) when no other NZCV readers/writers intervene, and
+    convert un-folded <32-bit OP_TESTNZ to OP_TESTZ when safe.
+  - Pattern C: fold zero-extended <32-bit OP_SUBNZCV(..., 0) and
+    OP_TESTNZ/OP_TESTZ(x, x) (EQ/NEQ/UGT/ULE) to 32-bit cbz/cbnz via
+    HasZeroUpperBits (OP_LOADMEM/OP_LOADMEMTSO, OP_BFE lsb==0, OP_AND).
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ .../RedundantFlagCalculationElimination.cpp   | 134 +++++++++++++++---
+ 1 file changed, 114 insertions(+), 20 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index be30dd1..4e2ef07 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -160,6 +160,7 @@ private:
+   FlagInfo Classify(IROp_Header* Node);
+   unsigned FlagsForCondClassType(CondClass Cond);
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
++  bool IsFlagPreservingOp(IROp_Header* Op);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+   CondClass X86ToArmFloatCond(CondClass X86);
+   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
+@@ -271,6 +272,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+   case OP_ADDNZCV:
+   case OP_SUBNZCV:
+   case OP_TESTNZ:
++  case OP_TESTZ:
+   case OP_FCMP:
+   case OP_STORENZCV:
+     return FlagInfo::Pack({
+@@ -580,7 +582,14 @@ static void RemoveWithDeadConstArgs(IREmitter* IREmit, IRListView& CurrentIR, Re
+   IREmit->Remove(Node);
+ 
+   for (uint8_t i = 0; i < NumArgs && i < ArgNodes.size(); ++i) {
+-    if (CurrentIR.GetOp<IR::IROp_Header>(ArgNodes[i])->Op == OP_CONSTANT && ArgNodes[i]->GetUses() == 0) {
++    bool Seen = false;
++    for (uint8_t j = 0; j < i; ++j) {
++      if (ArgNodes[j] == ArgNodes[i]) {
++        Seen = true;
++        break;
++      }
++    }
++    if (!Seen && CurrentIR.GetOp<IR::IROp_Header>(ArgNodes[i])->Op == OP_CONSTANT && ArgNodes[i]->GetUses() == 0) {
+       IREmit->Remove(ArgNodes[i]);
+     }
+   }
+@@ -596,19 +605,81 @@ static std::optional<CondClass> SignBitCond(CondClass Cond) {
+   }
+ }
+ 
++static std::optional<CondClass> ZeroBranchCond(CondClass Cond) {
++  switch (Cond) {
++  case CondClass::EQ:
++  case CondClass::ULE: return CondClass::EQ;
++  case CondClass::NEQ:
++  case CondClass::UGT: return CondClass::NEQ;
++  default: return std::nullopt;
++  }
++}
++
++static bool HasZeroUpperBits(IRListView& CurrentIR, Ref SrcNode, OpSize Size) {
++  if (Size < OpSize::i8Bit || Size >= OpSize::i32Bit) {
++    return false;
++  }
++
++  const auto* SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
++  switch (SrcOp->Op) {
++  case OP_LOADMEM: {
++    const auto* Load = SrcOp->C<IR::IROp_LoadMem>();
++    return Load->Class == RegClass::GPR && SrcOp->Size >= OpSize::i8Bit && SrcOp->Size <= Size;
++  }
++  case OP_LOADMEMTSO: {
++    const auto* Load = SrcOp->C<IR::IROp_LoadMemTSO>();
++    return Load->Class == RegClass::GPR && SrcOp->Size >= OpSize::i8Bit && SrcOp->Size <= Size;
++  }
++  case OP_BFE: {
++    if (SrcOp->Size != OpSize::i32Bit && SrcOp->Size != OpSize::i64Bit) {
++      return false;
++    }
++    const auto* Bfe = SrcOp->C<IR::IROp_Bfe>();
++    return Bfe->lsb == 0 && Bfe->Width > 0 && Bfe->Width <= OpSizeAsBits(Size);
++  }
++  case OP_AND: {
++    if (SrcOp->Size != OpSize::i32Bit && SrcOp->Size != OpSize::i64Bit) {
++      return false;
++    }
++    if (auto Match = MatchRegConst(CurrentIR, SrcOp, /*Commutative=*/true)) {
++      return ((Match->Const & MaskForSize(SrcOp->Size)) & ~MaskForSize(Size)) == 0;
++    }
++    return false;
++  }
++  default: return false;
++  }
++}
++
+ static CondClass ZeroTestBitCond(CondClass Cond) {
+   return Cond == CondClass::NEQ ? CondClass::TSTNZ : CondClass::TSTZ;
+ }
+ 
+-void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
+-  // Skip past StoreRegisters at the end -- they don't touch flags.
+-  auto PrevWrap = CodeNode->Header.Previous;
+-  while (CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREREGISTER ||
+-         CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREPF || CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op == OP_STOREAF) {
+-    PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
++bool DeadFlagCalculationEliminination::IsFlagPreservingOp(IROp_Header* Op) {
++  switch (Op->Op) {
++  case OP_STOREREGISTER:
++  case OP_STOREPF:
++  case OP_STOREAF:
++  case OP_STORECONTEXT:
++  case OP_STORECONTEXTPAIR:
++  case OP_GUESTOPCODE:
++  case OP_CONSTANT:
++  case OP_INLINECONSTANT: return true;
++  case OP_INVALIDATEFLAGS: return (Classify(Op).Write() & FLAG_NZCV) == 0;
++  default: return false;
+   }
++}
++
++void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
++  // Skip past flag-preserving stores/metadata -- they don't read or modify NZCV.
++  auto SkipFlagPreservingBack = [&](Ref Node) {
++    auto PrevWrap = Node->Header.Previous;
++    while (IsFlagPreservingOp(CurrentIR.GetOp<IR::IROp_Header>(PrevWrap))) {
++      PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
++    }
++    return CurrentIR.GetNode(PrevWrap);
++  };
+ 
+-  Ref PrevNode = CurrentIR.GetNode(PrevWrap);
++  Ref PrevNode = SkipFlagPreservingBack(CodeNode);
+   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevNode);
+   if (Prev->Op == OP_AXFLAG) {
+     // Pattern match a branch fed by AXFLAG.
+@@ -622,6 +693,20 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+     return;
+   }
+ 
++  bool PeeledCarryInvert = false;
++  if (Prev->Op == OP_CARRYINVERT && (Op->Cond == CondClass::UGT || Op->Cond == CondClass::ULE)) {
++    Ref BeforeCarryInvertNode = SkipFlagPreservingBack(PrevNode);
++    auto* BeforeCarryInvertOp = CurrentIR.GetOp<IR::IROp_Header>(BeforeCarryInvertNode);
++    if (BeforeCarryInvertOp->Op == OP_TESTNZ || BeforeCarryInvertOp->Op == OP_TESTZ) {
++      // TestNZ/TestZ zeros C; cfinv flips it to 1, so UGT (C==1 && Z==0) === NEQ and ULE === EQ.
++      Op->Cond = Op->Cond == CondClass::UGT ? CondClass::NEQ : CondClass::EQ;
++      IREmit->Remove(PrevNode);
++      PrevNode = BeforeCarryInvertNode;
++      Prev = BeforeCarryInvertOp;
++      PeeledCarryInvert = true;
++    }
++  }
++
+   if (Prev->Op == OP_SUBNZCV) {
+     if (Prev->Size < OpSize::i8Bit || Prev->Size > OpSize::i64Bit) {
+       return;
+@@ -632,23 +717,22 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+       return;
+     }
+ 
+-    if (Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) {
+-      if (Prev->Size < OpSize::i32Bit) {
+-        return;
+-      }
+-
++    if (auto ZeroCond = ZeroBranchCond(Op->Cond)) {
+       auto* Src0Op = CurrentIR.GetOp<IR::IROp_Header>(Match->RegNode);
+       if (Src0Op->Op == OP_AND && Match->RegNode->GetUses() == 1 && Src0Op->Size >= OpSize::i8Bit && Src0Op->Size <= OpSize::i64Bit) {
+         if (auto BitMatch = MatchSingleBitMask(CurrentIR, Src0Op, Prev->Size)) {
+-          FoldToBitBranch(IREmit, CodeNode, Op, BitMatch->Src, BitMatch->Bit, ZeroTestBitCond(Op->Cond));
++          FoldToBitBranch(IREmit, CodeNode, Op, BitMatch->Src, BitMatch->Bit, ZeroTestBitCond(*ZeroCond));
+           RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+           RemoveWithDeadConstArgs(IREmit, CurrentIR, Match->RegNode);
+           return;
+         }
+       }
+ 
+-      FoldToZeroBranch(IREmit, CodeNode, Op, Match->RegNode, Prev->Size, Op->Cond);
+-      RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
++      if (Prev->Size >= OpSize::i32Bit || HasZeroUpperBits(CurrentIR, Match->RegNode, Prev->Size)) {
++        const OpSize CompareSize = Prev->Size >= OpSize::i32Bit ? Prev->Size : OpSize::i32Bit;
++        FoldToZeroBranch(IREmit, CodeNode, Op, Match->RegNode, CompareSize, *ZeroCond);
++        RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
++      }
+       return;
+     }
+ 
+@@ -669,18 +753,28 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+     }
+ 
+     if (Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) {
+-      if (Prev->Size >= OpSize::i32Bit && Prev->Args[0] == Prev->Args[1]) {
++      if (Prev->Args[0] == Prev->Args[1]) {
+         Ref Src0Node = CurrentIR.GetNode(Prev->Args[0]);
+-        if (IsGPRNode(CurrentIR.GetOp<IR::IROp_Header>(Src0Node))) {
+-          FoldToZeroBranch(IREmit, CodeNode, Op, Src0Node, Prev->Size, Op->Cond);
++        if (IsGPRNode(CurrentIR.GetOp<IR::IROp_Header>(Src0Node)) &&
++            (Prev->Size >= OpSize::i32Bit || HasZeroUpperBits(CurrentIR, Src0Node, Prev->Size))) {
++          const OpSize CompareSize = Prev->Size >= OpSize::i32Bit ? Prev->Size : OpSize::i32Bit;
++          FoldToZeroBranch(IREmit, CodeNode, Op, Src0Node, CompareSize, Op->Cond);
+           RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
++          return;
+         }
+-        return;
+       }
+ 
+       if (auto BitMatch = MatchSingleBitMask(CurrentIR, Prev, Prev->Size)) {
+         FoldToBitBranch(IREmit, CodeNode, Op, BitMatch->Src, BitMatch->Bit, ZeroTestBitCond(Op->Cond));
+         RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
++        return;
++      }
++
++      if (PeeledCarryInvert && Prev->Op == OP_TESTNZ && Prev->Size < OpSize::i32Bit) {
++        const auto* Src2Op = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[1]);
++        if (Src2Op->Op != OP_INLINECONSTANT || (Src2Op->C<IR::IROp_InlineConstant>()->Constant & ~MaskForSize(Prev->Size)) == 0) {
++          Prev->Op = OP_TESTZ;
++        }
+       }
+       return;
+     }

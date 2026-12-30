@@ -1,0 +1,581 @@
+From e84cc82b169d21a3b5f484d9bfacb05943ee6bd6 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:44:54 +0100
+Subject: [PATCH] SignalDelegator: fix deferred signal drain, SigSuspend races,
+ ptrace SIGSYS mask, FastLookupExit resume, and pause deferral
+
+---
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  12 +
+ .../LinuxEmulation/ArchHelpers/MContext.h     |   1 +
+ .../LinuxSyscalls/SignalDelegator.cpp         | 283 ++++++++++--------
+ .../SignalDelegator/GuestFramesManagement.cpp |   7 +-
+ .../LinuxSyscalls/ThreadManager.h             |   1 +
+ 5 files changed, 176 insertions(+), 128 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 80d53ab..141dc19 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -95,6 +95,18 @@ void Dispatcher::EmitDispatcher() {
+ 
+   ARMEmitter::ForwardLabel CompileSingleStep;
+   AbsoluteLoopTopAddressFillSRA = GetCursorAddress<uint64_t>();
++#ifndef _WIN32
++  {
++    // Re-armed by rt_sigreturn when more deferred signals or a deferred pause remain pending.
++    constexpr size_t InterruptPageOffset =
++      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++    if constexpr (InterruptPageOffset <= 32760) {
++      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
++    } else {
++      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
++    }
++  }
++#endif
+ 
+   FillStaticRegs();
+   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
+diff --git a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+index fb6ab8c..46d8b5d 100644
+--- a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
++++ b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+@@ -21,6 +21,7 @@ namespace FEX::ArchHelpers::Context {
+ enum ContextFlags : uint32_t {
+   CONTEXT_FLAG_INJIT = (1U << 0),
+   CONTEXT_FLAG_SYSCALLINFO_CLEARED = (1U << 1), ///< the guest handler was entered from the C++ half of a syscall: ClearedSyscallInfo is its InSyscallInfo
++  CONTEXT_FLAG_DISPATCH_EXIT = (1U << 2),       ///< interrupted at FastLookupExit / dispatcher entry: rt_sigreturn must re-dispatch via AbsoluteLoopTopAddressFillSRA
+ };
+ 
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 3eb8a0f..d1d2592 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -320,6 +320,9 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
+       const uint64_t ExpectedHostMask = NewGuestMask & ~RequiredMask;
+       if (NewGuestMask != Context->GuestSignalMask) {
+         memcpy(&ArchHelpers::Context::GetUContext(ucontext)->uc_sigmask, &ExpectedHostMask, sizeof(uint64_t));
++        for (auto& Deferred : ThreadObject->SignalInfo.DeferredSignalFrames) {
++          Deferred.SigMask = ExpectedHostMask;
++        }
+       } else {
+         // Handler did not edit uc_sigmask: preserve Context->sa_mask (e.g. if an async signal interrupted a host handler).
+         const uint64_t RestoredHostMask = Context->sa_mask & ~RequiredMask;
+@@ -397,7 +400,10 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     }
+   }
+ 
+-  if (IsAddressInFastLookupExit(ArchHelpers::Context::GetPc(ucontext))) {
++  const uint64_t EntryPC = ArchHelpers::Context::GetPc(ucontext);
++  const bool FromFastLookupExit = IsAddressInFastLookupExit(EntryPC);
++  const bool FromDispatchEntry = (EntryPC == Config.AbsoluteLoopTopAddressFillSRA);
++  if (FromFastLookupExit) {
+     // Faulted or trapped in Dispatcher's fast L3 lookup exit ([l_Done, br) or l_Miss trailing b(&l_Done)).
+     // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
+     // and synchronous faults/traps here have live SRA registers and State.rip already holds the target guest RIP.
+@@ -405,6 +411,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+   }
+ 
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
++  if (FromFastLookupExit || FromDispatchEntry) {
++    ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT;
++  }
+   if (IsTrapSignal && ThreadObject->SignalInfo.HasTrapSavedHostMask) {
+     ContextBackup->sa_mask = ThreadObject->SignalInfo.TrapSavedHostMask;
+     ThreadObject->SignalInfo.HasTrapSavedHostMask = false;
+@@ -601,21 +610,26 @@ bool SignalDelegator::HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, i
+     // We use this to track if it is safe to clear cache
+     --Thread->CurrentFrame->SignalHandlerRefCounter;
+ 
+-    if (ThreadObject->SignalInfo.DeferredSignalFrames.size() != 0) {
+-      // If we have more deferred frames to process then mprotect back to PROT_NONE.
+-      // It will have been RW coming in to this sigreturn and now we need to remove permissions
+-      // to ensure FEX trampolines back to the SIGSEGV deferred handler.
++    if (!ThreadObject->SignalInfo.DeferredSignalFrames.empty() ||
++        ThreadObject->SignalInfo.DeferredPauseEvent.load(std::memory_order_relaxed) != SignalEvent::Nothing) {
++      // If we have more deferred frames or a deferred pause to process then mprotect back to PROT_NONE.
+       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
+     }
+     return true;
+   }
+ 
+   if (ArchHelpers::Context::GetPc(ucontext) == Config.PauseReturnInstruction) {
++    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+     RestoreThreadState(Thread, ucontext, RestoreType::TYPE_PAUSE);
+ 
+     // Ref count our faults
+     // We use this to track if it is safe to clear cache
+     --Thread->CurrentFrame->SignalHandlerRefCounter;
++
++    if (!ThreadObject->SignalInfo.DeferredSignalFrames.empty() ||
++        ThreadObject->SignalInfo.DeferredPauseEvent.load(std::memory_order_relaxed) != SignalEvent::Nothing) {
++      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
++    }
+     return true;
+   }
+ 
+@@ -627,67 +641,35 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+   SignalEvent SignalReason = ThreadObject->SignalReason.load();
+   auto Frame = Thread->CurrentFrame;
+ 
+-  if (SignalReason == SignalEvent::Pause) {
++  if (SignalReason == SignalEvent::Pause || SignalReason == SignalEvent::Stop) {
+     const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+-
+-    // Store our thread state so we can come back to this
+-    StoreThreadState(Thread, Signal, ucontext);
+-
+-    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC)) {
+-      // We are in jit (or fast L3 lookup exit where SRA is live); let ThreadPauseHandlerAddressSpillSRA spill once.
+-      ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
+-    } else {
+-      // We are in non-jit, SRA is already spilled
+-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(OldPC), "Signals in dispatcher have unsynchronized "
+-                                                        "context");
+-#endif
+-      ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddress);
++    const bool InJITOrFastExit = CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC);
++    if (!InJITOrFastExit && Frame->State.DeferredSignalRefCount.Load() != 0) {
++      // Thread is inside a deferred-signal C++/lookup section: defer the pause/stop to the fault check on exit
++      // so we never clobber locks or half-spilled SRA state.
++      ThreadObject->SignalInfo.DeferredPauseEvent.store(SignalReason, std::memory_order_release);
++      ThreadObject->SignalReason.store(SignalEvent::Nothing);
++      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
++      return true;
+     }
+ 
+-    // Set our state register to point to our guest thread data
+-    ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
+-
+-    // Ref count our faults
+-    // We use this to track if it is safe to clear cache
+-    ++Thread->CurrentFrame->SignalHandlerRefCounter;
+-
+-    ThreadObject->SignalReason.store(SignalEvent::Nothing);
+-    return true;
+-  }
++    if (SignalReason == SignalEvent::Pause) {
++      StoreThreadState(Thread, Signal, ucontext);
++      ArchHelpers::Context::SetPc(ucontext,
++                                  InJITOrFastExit ? Config.ThreadPauseHandlerAddressSpillSRA : Config.ThreadPauseHandlerAddress);
++      ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
++      ++Thread->CurrentFrame->SignalHandlerRefCounter;
++      ThreadObject->SignalReason.store(SignalEvent::Nothing);
++      return true;
++    }
+ 
+-  if (SignalReason == SignalEvent::Stop) {
+-    // Our thread is stopping
+-    // We don't care about anything at this point
+-    // Set the stack to our starting location when we entered the core and get out safely
++    // SignalEvent::Stop: abandon execution safely to the dispatcher stop handler.
+     ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
+-
+-    // Our ref counting doesn't matter anymore
+     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
+-
+-    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+-    // Set the new PC
+-    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC)) {
+-      // We are in jit (or fast L3 lookup exit where SRA is live), SRA must be spilled
+-      ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddressSpillSRA);
+-    } else {
+-      // We are in non-jit, SRA is already spilled
+-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(OldPC), "Signals in dispatcher have unsynchronized "
+-                                                        "context");
+-#endif
+-      ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddress);
+-    }
+-
+-    // We need to be a little bit careful here
+-    // If we were already paused (due to GDB) and we are immediately stopping (due to gdb kill)
+-    // Then we need to ensure we don't double decrement our idle thread counter
++    ArchHelpers::Context::SetPc(ucontext, InJITOrFastExit ? Config.ThreadStopHandlerAddressSpillSRA : Config.ThreadStopHandlerAddress);
+     if (ThreadObject->ThreadSleeping) {
+-      // If the thread was sleeping then its idle counter was decremented
+-      // Reincrement it here to not break logic
+       FEX::HLE::_SyscallHandler->TM.IncrementIdleRefCount();
+     }
+-
+     ThreadObject->SignalReason.store(SignalEvent::Nothing);
+     return true;
+   }
+@@ -700,6 +682,10 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+     --Thread->CurrentFrame->SignalHandlerRefCounter;
+ 
+     ThreadObject->SignalReason.store(SignalEvent::Nothing);
++    if (!ThreadObject->SignalInfo.DeferredSignalFrames.empty() ||
++        ThreadObject->SignalInfo.DeferredPauseEvent.load(std::memory_order_relaxed) != SignalEvent::Nothing) {
++      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
++    }
+     return true;
+   }
+   return false;
+@@ -781,10 +767,24 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState*
+ 
+ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext) {
+   auto Thread = ThreadObject->Thread;
++  ucontext_t* _context = (ucontext_t*)UContext;
+ 
+   if (PtraceEmu::TryGuestSignalStop(Thread->CurrentFrame, Signal)) {
+     // A ptrace tracer was shown this guest int3/fault as a signal-delivery stop and suppressed it: resume the guest
+     // at the (possibly rewritten) register state instead of delivering the signal.
++    if (Signal == SIGSYS && ThreadObject->SignalInfo.HasTrapSavedHostMask) {
++      const uint64_t RestoredHostMask =
++        ThreadObject->SignalInfo.TrapSavedHostMask & ~RequiredSignalsMask.load(std::memory_order_relaxed);
++      memcpy(&_context->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
++      ThreadObject->SignalInfo.HasTrapSavedHostMask = false;
++      ThreadObject->SeccompTrapRIP = 0;
++      ThreadObject->SignalInfo.CurrentHostSignalMask = RestoredHostMask;
++      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = SignalMaskFix();
++    }
++    if (!CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(UContext))) {
++      ArchHelpers::Context::SetSp(
++        UContext, ThreadObject->JITStackSP ? ThreadObject->JITStackSP : Thread->CurrentFrame->ReturningStackLocation);
++    }
+     Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException = false;
+     ArchHelpers::Context::SetPc(UContext, Config.AbsoluteLoopTopAddressFillSRA);
+     ArchHelpers::Context::SetFillSRASingleInst(UContext, false);
+@@ -792,8 +792,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     return;
+   }
+ 
+-  ucontext_t* _context = (ucontext_t*)UContext;
+   auto SigInfo = *static_cast<siginfo_t*>(Info);
++  const bool MaskFix = SignalMaskFix();
++  bool FromDeferredFault = false;
+ 
+   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
+   SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::HostArrive, Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val,
+@@ -801,46 +802,67 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
+     if (!MustDeferSignal) {
+       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
+-      // Pull a signal frame off the stack.
+-
+       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_READ | PROT_WRITE);
+ 
+-      if (ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
+-        // No signals to defer. Just set the fault page back to RW and continue execution.
+-        // This occurs as a minor race condition between the refcount decrement and the access to the fault page.
+-        memcpy(&ThreadObject->SignalInfo.CurrentHostSignalMask, &_context->uc_sigmask, sizeof(uint64_t));
+-        ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
++      const auto PendingPause =
++        ThreadObject->SignalInfo.DeferredPauseEvent.exchange(SignalEvent::Nothing, std::memory_order_acq_rel);
++      if (PendingPause != SignalEvent::Nothing) {
++        if (!ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
++          mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
++        }
++        ThreadObject->SignalReason.store(PendingPause);
++        HandleSignalPause(Thread, SIGNAL_FOR_PAUSE, Info, UContext);
+         return;
+       }
+ 
+-      const auto& Top = ThreadObject->SignalInfo.DeferredSignalFrames.back();
+-      Signal = Top.Signal;
+-      SigInfo = Top.Info;
+-      // sig mask has been updated at the defer time, recover the original mask (or updated mask if a mask syscall updated it)
+-      uint64_t RestoredHostMask = Top.SigMask;
+-      const size_t OverrideBase = ThreadObject->SignalInfo.DeferredHostMaskOverrideBase;
+-      if (OverrideBase < ThreadObject->SignalInfo.DeferredSignalFrames.size()) {
+-        RestoredHostMask =
+-          ThreadObject->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
+-        for (size_t i = OverrideBase; i < ThreadObject->SignalInfo.DeferredSignalFrames.size(); ++i) {
+-          ThreadObject->SignalInfo.DeferredSignalFrames[i].SigMask = RestoredHostMask;
++      FromDeferredFault = true;
++      bool FoundDeliverable = false;
++      while (!ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
++        const auto Top = ThreadObject->SignalInfo.DeferredSignalFrames.back();
++        Signal = Top.Signal;
++        SigInfo = Top.Info;
++        uint64_t RestoredHostMask = Top.SigMask;
++        const size_t OverrideBase = ThreadObject->SignalInfo.DeferredHostMaskOverrideBase;
++        if (OverrideBase < ThreadObject->SignalInfo.DeferredSignalFrames.size()) {
++          RestoredHostMask =
++            ThreadObject->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
++          for (size_t i = OverrideBase; i < ThreadObject->SignalInfo.DeferredSignalFrames.size(); ++i) {
++            ThreadObject->SignalInfo.DeferredSignalFrames[i].SigMask = RestoredHostMask;
++          }
++          ThreadObject->SignalInfo.DeferredHostMaskOverrideBase = std::numeric_limits<size_t>::max();
++        }
++        memcpy(&_context->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
++        ThreadObject->SignalInfo.CurrentHostSignalMask = RestoredHostMask;
++        ThreadObject->SignalInfo.CurrentHostSignalMaskValid = MaskFix;
++        ThreadObject->SignalInfo.DeferredSignalFrames.pop_back();
++
++        if ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) && IsAsyncSignal(&SigInfo, Signal)) {
++          ThreadObject->SignalInfo.PendingSignals |= 1ULL << (Signal - 1);
++          SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Masked, Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val,
++                        ThreadObject->SignalInfo.PendingSignals);
++          continue;
++        }
++
++        const SignalHandler& CandidateHandler = HostHandlers[Signal];
++        ThreadObject->SignalInfo.PendingSignals &= ~(1ULL << (Signal - 1));
++        if (CandidateHandler.GuestAction.sigaction_handler.handler == SIG_IGN ||
++            (CandidateHandler.GuestAction.sigaction_handler.handler == SIG_DFL &&
++             CandidateHandler.DefaultBehaviour == DEFAULT_IGNORE &&
++             !(CandidateHandler.OldAction.sa_flags & SA_SIGINFO) &&
++             (CandidateHandler.OldAction.handler == SIG_IGN || CandidateHandler.OldAction.handler == SIG_DFL))) {
++          continue;
+         }
+-        ThreadObject->SignalInfo.DeferredHostMaskOverrideBase = std::numeric_limits<size_t>::max();
++
++        FoundDeliverable = true;
++        break;
++      }
++
++      if (!FoundDeliverable) {
++        // No deliverable deferred signals remain; keep the fault page RW and resume execution.
++        memcpy(&ThreadObject->SignalInfo.CurrentHostSignalMask, &_context->uc_sigmask, sizeof(uint64_t));
++        ThreadObject->SignalInfo.CurrentHostSignalMaskValid = MaskFix;
++        return;
+       }
+-      memcpy(&_context->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
+-      ThreadObject->SignalInfo.CurrentHostSignalMask = RestoredHostMask;
+-      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+-      ThreadObject->SignalInfo.DeferredSignalFrames.pop_back();
+-
+-      // Until we re-protect the page to PROT_NONE, FEX will now *permanently* defer signals and /not/ check them.
+-      //
+-      // In order to return /back/ to a sane state, we wait for the rt_sigreturn to happen.
+-      // rt_sigreturn will check if there are any more deferred signals to handle
+-      // - If there are deferred signals
+-      //   - mprotect back to PROT_NONE
+-      //   - sigreturn will trampoline out to the previous fault address check, SIGSEGV and restart
+-      // - If there are *no* deferred signals
+-      //  - No need to mprotect, it is already RW
+     } else {
+ #ifdef ARCHITECTURE_arm64
+       // If RefCount != 0 then that means we hit an access with nested signal-deferring sections.
+@@ -872,10 +894,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     });
+ 
+     // Update our host signal mask so we don't hit race conditions with signals
+-    // This allows us to maintain the expected signal mask through the guest signal handling and then all the way back again
+     sigmask_val[0] = GetNewSigMask(Signal);
+     ThreadObject->SignalInfo.CurrentHostSignalMask = sigmask_val[0];
+-    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
++    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = false;
+ 
+     SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Deferred, Signal, 0, 0);
+ 
+@@ -886,14 +907,14 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     return;
+   }
+ 
+-  // Check for masked signals
+-  if (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1)) && IsAsyncSignal(&SigInfo, Signal)) {
++  // Check for masked signals (non-deferred path)
++  if (!FromDeferredFault && (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) && IsAsyncSignal(&SigInfo, Signal)) {
+     // This signal is masked, must defer until the guest updates the signal mask.
+     // Add it to the pending signal list
+     ThreadObject->SignalInfo.PendingSignals |= 1ULL << (Signal - 1);
+     SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Masked, Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val, ThreadObject->SignalInfo.PendingSignals);
+     memcpy(&ThreadObject->SignalInfo.CurrentHostSignalMask, &_context->uc_sigmask, sizeof(uint64_t));
+-    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
++    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = MaskFix;
+     return;
+   }
+ 
+@@ -911,13 +932,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     }
+   } else if (Handler.GuestAction.sigaction_handler.handler == SIG_IGN) {
+     memcpy(&ThreadObject->SignalInfo.CurrentHostSignalMask, &_context->uc_sigmask, sizeof(uint64_t));
+-    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
++    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = MaskFix;
+     return;
+   } else {
+     if (Handler.GuestHandler &&
+         Handler.GuestHandler(Thread, Signal, &SigInfo, UContext, &Handler.GuestAction, &ThreadObject->SignalInfo.GuestAltStack)) {
+       uint64_t NewMask = GetNewSigMask(Signal);
+-      if (SignalMaskFix()) {
++      if (MaskFix) {
+         // Linux blocks (interrupted mask | sa_mask | the signal itself unless SA_NODEFER) while the handler runs, and the guest sees
+         // exactly that when it reads or restores the mask; rt_sigreturn puts the interrupted mask back (RestoreThreadState).
+         uint64_t GuestNew = ThreadObject->SignalInfo.CurrentSignalMask.Val | Handler.GuestAction.sa_mask.Val;
+@@ -934,7 +955,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       // This allows us to maintain the expected signal mask through the guest signal handling and then all the way back again
+       memcpy(&_context->uc_sigmask, &NewMask, sizeof(uint64_t));
+       ThreadObject->SignalInfo.CurrentHostSignalMask = NewMask;
+-      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
++      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = MaskFix;
+ 
+       // We handled this signal, continue running
+       return;
+@@ -976,6 +997,10 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+   } else {
+     Handler.OldAction.handler(Signal);
+   }
++
++  if (FromDeferredFault && !ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
++    mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
++  }
+ }
+ 
+ void SignalDelegator::SaveTelemetry() {
+@@ -1576,16 +1601,17 @@ static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
+   }
+ }
+ 
+-static void SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint64_t RequiredMask, size_t DeferredCountAtEntry) {
++static void SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint64_t RequiredMask, size_t DeferredCountAtEntry,
++                                       bool UseSignalMaskFix) {
+   const uint64_t HostMask = Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredMask;
+-  Thread->SignalInfo.DeferredHostMaskOverrideBase = DeferredCountAtEntry;
++  // Override all deferred frames' restored masks, including frames already queued in outer defer regions.
++  Thread->SignalInfo.DeferredHostMaskOverrideBase = 0;
+   std::atomic_signal_fence(std::memory_order_seq_cst);
+-  // Now actually set the host mask when it differs from the kernel's current mask (or cache is invalid).
+-  // This will hide from the guest that we are not actually setting all of the masks it wants.
+-  if (!Thread->SignalInfo.CurrentHostSignalMaskValid || HostMask != Thread->SignalInfo.CurrentHostSignalMask) {
++  if (!UseSignalMaskFix || !Thread->SignalInfo.CurrentHostSignalMaskValid || HostMask != Thread->SignalInfo.CurrentHostSignalMask) {
+     if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
+       ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+-      if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
++      std::atomic_signal_fence(std::memory_order_seq_cst);
++      if (UseSignalMaskFix && Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
+         Thread->SignalInfo.CurrentHostSignalMask = HostMask;
+         Thread->SignalInfo.CurrentHostSignalMaskValid = true;
+       } else {
+@@ -1618,7 +1644,6 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread,
+     // Defer async signals across the mask + SYS_rt_sigprocmask update so an arriving handler cannot
+     // observe a half-updated mask or restore a stale Top.SigMask / CurrentHostSignalMask.
+     const size_t DeferredCountAtEntry = Thread->SignalInfo.DeferredSignalFrames.size();
+-    const size_t PrevOverrideBase = Thread->SignalInfo.DeferredHostMaskOverrideBase;
+     {
+       FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
+ 
+@@ -1630,9 +1655,12 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread,
+         Thread->SignalInfo.CurrentSignalMask.Val = SetVal;
+       }
+ 
+-      SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry);
++      SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry, SignalMaskFix());
++    }
++    if (Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0 &&
++        Thread->SignalInfo.DeferredSignalFrames.empty()) {
++      Thread->SignalInfo.DeferredHostMaskOverrideBase = std::numeric_limits<size_t>::max();
+     }
+-    Thread->SignalInfo.DeferredHostMaskOverrideBase = PrevOverrideBase;
+ 
+     // Wine brackets every server call with a block/restore pair (tens of thousands per second): only the ones made inside a guest
+     // signal handler are interesting.
+@@ -1679,49 +1707,54 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
+     return -EINVAL;
+   }
+ 
+-  uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
++  const uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
++  const uint64_t RequiredMask = RequiredSignalsMask.load(std::memory_order_relaxed);
++
++  // Block all maskable non-required signals across the PreviousSuspendMask/PendingSigSuspendRestore update so an
++  // arriving async signal cannot race before sigsuspend installs HostSet.
++  const uint64_t AllBlockMask = ~(RequiredMask | (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
++  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllBlockMask, nullptr, 8);
++  Thread->SignalInfo.CurrentHostSignalMaskValid = false;
+ 
+   // Backup the mask
+   Thread->SignalInfo.PreviousSuspendMask = Thread->SignalInfo.CurrentSignalMask;
+   // Set the new mask
+-  Thread->SignalInfo.CurrentSignalMask.Val = *set & IgnoredSignalsMask;
++  const uint64_t GuestSuspendMask = *set & IgnoredSignalsMask;
++  Thread->SignalInfo.CurrentSignalMask.Val = GuestSuspendMask;
+   Thread->SignalInfo.PendingSigSuspendRestore = true;
+-  sigset_t HostSet {};
+ 
++  sigset_t HostSet {};
+   sigemptyset(&HostSet);
+-
++  const uint64_t HostSuspendMask = GuestSuspendMask & ~RequiredMask;
+   for (int32_t i = 0; i < MAX_SIGNALS; ++i) {
+-    if (*set & (1ULL << i)) {
++    if (HostSuspendMask & (1ULL << i)) {
+       sigaddset(&HostSet, i + 1);
+     }
+   }
+ 
+-  // Additionally we must always listen to SIGNAL_FOR_PAUSE
+-  // This technically forces us in to a race but should be fine
+-  // SIGBUS and SIGILL can't happen so we don't need to listen for them
+-  // sigaddset(&HostSet, SIGNAL_FOR_PAUSE);
+-
+-  // Spin this in a loop until we aren't sigsuspended
+-  // This can happen in the case that the guest has sent signal that we can't block
+   uint64_t Result = sigsuspend(&HostSet);
++  const int SavedErrno = errno;
+ 
+   // Restore Previous signal mask if no waking handler consumed PendingSigSuspendRestore (or without SignalMaskFix),
+-  // and resync the kernel mask if CurrentHostSignalMask disagrees with the resulting guest mask.
++  // and resync the kernel mask from sigsuspend's AllBlockMask state.
+   const size_t DeferredCountAtEntry = Thread->SignalInfo.DeferredSignalFrames.size();
+-  const size_t PrevOverrideBase = Thread->SignalInfo.DeferredHostMaskOverrideBase;
+   {
+     FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
+     if (Thread->SignalInfo.PendingSigSuspendRestore || !SignalMaskFix()) {
+       Thread->SignalInfo.CurrentSignalMask = Thread->SignalInfo.PreviousSuspendMask;
+     }
+     Thread->SignalInfo.PendingSigSuspendRestore = false;
+-    SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry);
++    Thread->SignalInfo.CurrentHostSignalMaskValid = false;
++    SyncHostSignalMaskDeferred(Thread, RequiredMask, DeferredCountAtEntry, SignalMaskFix());
++  }
++  if (Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0 &&
++      Thread->SignalInfo.DeferredSignalFrames.empty()) {
++    Thread->SignalInfo.DeferredHostMaskOverrideBase = std::numeric_limits<size_t>::max();
+   }
+-  Thread->SignalInfo.DeferredHostMaskOverrideBase = PrevOverrideBase;
+ 
+   CheckForPendingSignals(Thread);
+ 
+-  return Result == -1 ? -errno : Result;
++  return Result == -1 ? -SavedErrno : Result;
+ }
+ 
+ uint64_t SignalDelegator::GuestSigTimedWait(uint64_t* set, siginfo_t* info, const struct timespec* timeout, size_t sigsetsize) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index 7e79b2a..2de7493 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -174,7 +174,7 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+   // which is abandoned rather than resumed, and a handler that moves rip back onto the `syscall` to retry it (Wine's
+   // native-syscall path for EAC: rip -= 2) makes the frame's RIP equal OriginalRIP again.
+   if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException ||
+-      Context->SeccompTrapRIP) {
++      Context->SeccompTrapRIP || (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
+ 
+     // Restore previous `InSyscallInfo` structure.
+     Frame->InSyscallInfo = Context->InSyscallInfo;
+@@ -259,7 +259,8 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+                                         FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
+   SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
+   // If the guest modified the RIP then we need to take special precautions here
+-  if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException || Context->SeccompTrapRIP) {
++  if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException || Context->SeccompTrapRIP ||
++      (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
+     // Restore previous `InSyscallInfo` structure.
+     Frame->InSyscallInfo = Context->InSyscallInfo;
+ 
+@@ -345,7 +346,7 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
+   RTSigFrame_i32* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(Context->UContextLocation);
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException ||
+-      Context->SeccompTrapRIP) {
++      Context->SeccompTrapRIP || (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_DISPATCH_EXIT)) {
+ 
+     // Restore previous `InSyscallInfo` structure.
+     Frame->InSyscallInfo = Context->InSyscallInfo;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+index 287e091..e19c489 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+@@ -97,6 +97,7 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
+ 
+     // Queue of thread local signal frames that have been deferred.
+     // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
++    std::atomic<FEX::HLE::SignalEvent> DeferredPauseEvent {FEX::HLE::SignalEvent::Nothing};
+     fextl::vector<DeferredSignalState> DeferredSignalFrames;
+   } SignalInfo {};
+ 

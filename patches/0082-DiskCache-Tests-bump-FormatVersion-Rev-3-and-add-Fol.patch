@@ -1,0 +1,880 @@
+From 8fd83caebe46255fbb9bd5df517d99c0fc966a37 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:49:58 +0100
+Subject: [PATCH] DiskCache, Tests: bump FormatVersion (Rev 3) and add
+ FoldBranch/VExtract tests
+
+Bump DiskCache::FormatVersion from Rev 2 to Rev 3 (0x8000 | (3 << 8) | 43 = 33579) to cover the FoldBranch and SVE256 VExtractToGPR codegen changes on top of the Rev 2 push/pop coalescing fix, and add unit + ASM tests for FoldBranch patterns and SVE256 VExtractToGPR upper lanes.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |   3 +-
+ .../APITests/FoldBranchAndVExtract.cpp        | 598 ++++++++++++++++++
+ unittests/ASM/FEX_bugs/FoldBranch.asm         | 239 +++++++
+ 3 files changed, 839 insertions(+), 1 deletion(-)
+ create mode 100644 FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+ create mode 100644 unittests/ASM/FEX_bugs/FoldBranch.asm
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index c377dc8..d094dea 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -261,7 +261,8 @@ namespace DiskCache {
+   // Revision 1 (eac-2611, on upstream 43): the eac-2610 series rebased onto FEX-2611.1 (POPF flags, IRET NT #GP,
+   // MOV to and from FS/GS in 64-bit mode, instructions longer than 15 bytes raise #GP(0), ...).
+   // Revision 2: stop coalescing OP_PUSH/OP_POP across OP_GUESTOPCODE boundaries.
+-  static constexpr uint16_t FormatVersion = 0x8000 | (2 << 8) | 43;
++  // Revision 3: expand DeadFlagCalculationElimination::FoldBranch and fix SVE256 VExtractToGPR upper-lane extraction.
++  static constexpr uint16_t FormatVersion = 0x8000 | (3 << 8) | 43;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+new file mode 100644
+index 0000000..833118b
+--- /dev/null
++++ b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+@@ -0,0 +1,598 @@
++// SPDX-License-Identifier: MIT
++#include <catch2/catch_test_macros.hpp>
++
++#include "Interface/Context/Context.h"
++#include "Interface/Core/ArchHelpers/Arm64Emitter.h"
++#include "Interface/Core/CPUBackend.h"
++#include "Interface/Core/JIT/DebugData.h"
++#include "Interface/Core/OpcodeDispatcher.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++#include "Interface/IR/Passes.h"
++#include "Interface/IR/RegisterAllocationData.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/IR/IR.h>
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/memory.h>
++#include <FEXCore/fextl/string.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <aarch64/cpu-aarch64.h>
++#include <aarch64/disasm-aarch64.h>
++#include <aarch64/instructions-aarch64.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++#include <utility>
++
++namespace {
++class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
++public:
++  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
++
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return {0, UINT64_MAX, true};
++  }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return std::nullopt;
++  }
++};
++
++struct IRBufferGuard {
++  explicit IRBufferGuard(FEXCore::IR::IREmitter* Emit_)
++    : Emit(Emit_) {
++    Emit->ReownOrClaimBuffer();
++  }
++  ~IRBufferGuard() {
++    Emit->DelayedDisownBuffer();
++  }
++  FEXCore::IR::IREmitter* Emit;
++};
++
++struct FoldBranchTestFixture {
++  FoldBranchTestFixture() {
++    FEXCore::Config::Initialize();
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++
++    FEXCore::HostFeatures Features {};
++    Features.DCacheLineLog2 = 4;
++    Features.ProcessFeatures.Is64BitMode = 1;
++    Features.ProcessFeatures.SupportsAVX = 1;
++    Features.ProcessFeatures.SupportsSVE256 = 1;
++    Features.SupportsFlagM = 1;
++    Features.SupportsFlagM2 = 1;
++
++    CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    CTX->SetSignalDelegator(&SignalDelegator);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++
++    CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
++    Thread = CTX->CreateThread(nullptr);
++    REQUIRE(Thread != nullptr);
++  }
++
++  ~FoldBranchTestFixture() {
++    if (Thread) {
++      CTX->DestroyThread(Thread);
++    }
++    CTX.reset();
++    FEXCore::Config::Shutdown();
++  }
++
++  FEXCore::SignalDelegator SignalDelegator {};
++  TestSyscallHandler SyscallHandler {};
++  fextl::unique_ptr<FEXCore::Context::Context> CTX;
++  FEXCore::Context::ContextImpl* CTXImpl {};
++  FEXCore::Core::InternalThreadState* Thread {};
++};
++
++constexpr uint64_t kTestEntryRIP = 0x10000ULL;
++
++void VerifyUseCounts(FEXCore::IR::IRListView View) {
++  const auto Count = View.GetSSACount();
++  fextl::vector<uint32_t> Uses(Count, 0);
++
++  for (auto [BlockNode, _] : View.GetBlocks()) {
++    for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
++      const uint8_t NumArgs = FEXCore::IR::GetRAArgs(IROp->Op);
++      for (uint32_t i = 0; i < NumArgs; ++i) {
++        const auto Arg = IROp->Args[i];
++        if (Arg.IsImmediate()) {
++          continue;
++        }
++        const auto ArgID = Arg.ID();
++        if (ArgID.IsValid()) {
++          Uses[ArgID.Value]++;
++        }
++      }
++    }
++  }
++
++  for (uint32_t i = 0; i < Count; ++i) {
++    auto [Node, IROp] = View.at(FEXCore::IR::NodeID {i})();
++    if (IROp->Op != FEXCore::IR::OP_CODEBLOCK && IROp->Op != FEXCore::IR::OP_IRHEADER) {
++      INFO("Node %" << i << " (" << FEXCore::IR::GetName(IROp->Op) << ")");
++      CHECK(Node->NumUses == Uses[i]);
++    }
++  }
++}
++
++bool BlockContainsOp(FEXCore::IR::IRListView View, FEXCore::IR::Ref Block, FEXCore::IR::IROps Op) {
++  for (auto [_, Header] : View.GetCode(Block)) {
++    if (Header->Op == Op) {
++      return true;
++    }
++  }
++  return false;
++}
++
++fextl::vector<fextl::string> DisassembleSubblock(const FEXCore::CPU::CPUBackend::CompiledCode& Code,
++                                                 const FEXCore::Core::DebugData& Debug, size_t BlockIdx = 0) {
++  REQUIRE(BlockIdx < Debug.Subblocks.size());
++  const auto& Sub = Debug.Subblocks[BlockIdx];
++  REQUIRE(Sub.HostCodeSize % 4 == 0);
++
++  char Buf[512];
++  vixl::aarch64::Disassembler Disasm(Buf, sizeof(Buf));
++  vixl::aarch64::Decoder Decoder;
++  Decoder.AppendVisitor(&Disasm);
++
++  fextl::vector<fextl::string> Lines;
++  const auto* Begin = reinterpret_cast<const vixl::aarch64::Instruction*>(Code.BlockBegin + Sub.HostCodeOffset);
++  const auto* End = reinterpret_cast<const vixl::aarch64::Instruction*>(Code.BlockBegin + Sub.HostCodeOffset + Sub.HostCodeSize);
++  for (const auto* Inst = Begin; Inst < End; Inst += 4) {
++    Decoder.Decode(Inst);
++    Lines.emplace_back(Disasm.GetOutput());
++  }
++  return Lines;
++}
++
++bool ContainsDisasmLine(const fextl::vector<fextl::string>& Lines, std::string_view Substr) {
++  return std::any_of(Lines.begin(), Lines.end(), [&](const fextl::string& Line) {
++    return std::string_view(Line).find(Substr) != std::string_view::npos;
++  });
++}
++
++struct BuiltBranchIR {
++  FEXCore::IR::Ref EntryBlock {};
++  FEXCore::IR::Ref Src {};
++  FEXCore::IR::Ref CondJumpNode {};
++};
++
++template<typename BuilderFn>
++BuiltBranchIR BuildBranchIR(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass Cond, BuilderFn&& Builder,
++                            bool SuccessorClobbersNZCV = true) {
++  auto IRHeader = Emit->_IRHeader(Emit->Invalid(), kTestEntryRIP, 0, 1, 0, 0);
++  auto EntryBlock = Emit->CreateCodeNode(true, 0);
++  IRHeader.first->Blocks = Emit->WrapNode(EntryBlock);
++  Emit->SetCurrentCodeBlock(EntryBlock);
++
++  auto Src = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
++  Builder(EntryBlock, Src);
++
++  auto CondJump =
++    Emit->_CondJump(Emit->Invalid(), Emit->Invalid(), Emit->Invalid(), Emit->Invalid(), Cond, FEXCore::IR::OpSize::iInvalid, true);
++
++  auto EmitBranchTail = [&](FEXCore::IR::Ref TargetBlock, uint64_t OffsetVal) {
++    Emit->SetCurrentCodeBlock(TargetBlock);
++    if (SuccessorClobbersNZCV) {
++      auto Val = Emit->_LoadRegister(2, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
++      auto Sum = Emit->_AddWithFlags(FEXCore::IR::OpSize::i64Bit, Val, Emit->_InlineConstant(OffsetVal));
++      auto Store = Emit->_StoreRegister(Sum, FEXCore::IR::OpSize::i64Bit);
++      Store.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 2).Raw;
++    }
++    Emit->_ExitFunction(FEXCore::IR::OpSize::i64Bit, Emit->_InlineConstant(kTestEntryRIP + OffsetVal), FEXCore::IR::BranchHint::None,
++                        Emit->Invalid(), Emit->Invalid());
++  };
++
++  auto TrueBlock = Emit->CreateNewCodeBlockAtEnd();
++  auto FalseBlock = Emit->CreateNewCodeBlockAtEnd();
++  Emit->SetTrueJumpTarget(CondJump, TrueBlock);
++  Emit->SetFalseJumpTarget(CondJump, FalseBlock);
++  EmitBranchTail(TrueBlock, 4);
++  EmitBranchTail(FalseBlock, 8);
++
++  return {EntryBlock, Src, CondJump.Node};
++}
++
++template<typename BuilderFn>
++auto RunDFEAndValidate(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass Cond, BuilderFn&& Builder,
++                       bool SuccessorClobbersNZCV = true) {
++  auto Built = BuildBranchIR(Emit, Cond, std::forward<BuilderFn>(Builder), SuccessorClobbersNZCV);
++  FEXCore::IR::CreateDeadFlagCalculationElimination()->Run(Emit);
++  FEXCore::IR::Validation::CreateIRValidation()->Run(Emit);
++  VerifyUseCounts(Emit->ViewIR());
++  return Built;
++}
++} // namespace
++
++TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - SubNZCV zero and And peeling") {
++  FEXCore::IR::IREmitter* Emit = Thread->OpDispatcher.get();
++
++  SECTION("SubNZCV 32-bit and 64-bit EQ/NEQ folds to cbz/cbnz") {
++    for (auto Size : {FEXCore::IR::OpSize::i32Bit, FEXCore::IR::OpSize::i64Bit}) {
++      for (auto Cond : {FEXCore::IR::CondClass::EQ, FEXCore::IR::CondClass::NEQ}) {
++        IRBufferGuard Guard(Emit);
++        auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++          Emit->_SubNZCV(Size, Src, Emit->_InlineConstant(0));
++        });
++
++        auto View = Emit->ViewIR();
++        auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++        CHECK_FALSE(Jump->FromNZCV);
++        CHECK(Jump->Cond == Cond);
++        CHECK(Jump->CompareSize == Size);
++        CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++        CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 0);
++        CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_SUBNZCV));
++      }
++    }
++  }
++
++  SECTION("SubNZCV peels single-use single-bit And into tbz/tbnz") {
++    for (auto Cond : {FEXCore::IR::CondClass::EQ, FEXCore::IR::CondClass::NEQ}) {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        auto Masked = Emit->_And(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(1ULL << 6));
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, Masked, Emit->_InlineConstant(0));
++      });
++
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == (Cond == FEXCore::IR::CondClass::EQ ? FEXCore::IR::CondClass::TSTZ : FEXCore::IR::CondClass::TSTNZ));
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 6);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_SUBNZCV));
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_AND));
++    }
++  }
++
++  SECTION("SubNZCV does not peel multi-use And or out-of-width 64-bit mask") {
++    {
++      IRBufferGuard Guard(Emit);
++      FEXCore::IR::Ref AndNode {};
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::NEQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        AndNode = Emit->_And(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(1ULL << 6));
++        auto Store = Emit->_StoreRegister(AndNode, FEXCore::IR::OpSize::i64Bit);
++        Store.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 1).Raw;
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, AndNode, Emit->_InlineConstant(0));
++      });
++
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::NEQ);
++      CHECK(Jump->CompareSize == FEXCore::IR::OpSize::i32Bit);
++      CHECK(View.GetNode(Jump->Cmp1) == AndNode);
++      CHECK(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_AND));
++    }
++
++    {
++      IRBufferGuard Guard(Emit);
++      FEXCore::IR::Ref AndNode {};
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        AndNode = Emit->_And(FEXCore::IR::OpSize::i64Bit, Src, Emit->_InlineConstant(1ULL << 32));
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, AndNode, Emit->_InlineConstant(0));
++      });
++
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::EQ);
++      CHECK(Jump->CompareSize == FEXCore::IR::OpSize::i32Bit);
++      CHECK(View.GetNode(Jump->Cmp1) == AndNode);
++      CHECK(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_AND));
++    }
++  }
++
++  SECTION("SubNZCV 8/16/32/64-bit MI/PL/SLT/SGE folds to sign-bit tbz/tbnz and cleans dead Constant(0)") {
++    const std::array<std::pair<FEXCore::IR::OpSize, uint32_t>, 4> Sizes {{
++      {FEXCore::IR::OpSize::i8Bit, 7},
++      {FEXCore::IR::OpSize::i16Bit, 15},
++      {FEXCore::IR::OpSize::i32Bit, 31},
++      {FEXCore::IR::OpSize::i64Bit, 63},
++    }};
++    for (auto [Size, SignBit] : Sizes) {
++      for (auto Cond : {FEXCore::IR::CondClass::MI, FEXCore::IR::CondClass::PL, FEXCore::IR::CondClass::SLT, FEXCore::IR::CondClass::SGE}) {
++        IRBufferGuard Guard(Emit);
++        auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++          Emit->_SubNZCV(Size, Src, Emit->Constant(0));
++        });
++
++        auto View = Emit->ViewIR();
++        auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++        const bool IsNeg = (Cond == FEXCore::IR::CondClass::MI || Cond == FEXCore::IR::CondClass::SLT);
++        CHECK_FALSE(Jump->FromNZCV);
++        CHECK(Jump->Cond == (IsNeg ? FEXCore::IR::CondClass::TSTNZ : FEXCore::IR::CondClass::TSTZ));
++        CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++        CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == SignBit);
++        CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_SUBNZCV));
++        CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_CONSTANT));
++      }
++    }
++  }
++
++  SECTION("SubNZCV guards against InlineConstant Src0, 0 - x, and SGT/SLE") {
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref) {
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, Emit->_InlineConstant(0), Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::SLT, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, Emit->_InlineConstant(0), Src);
++      });
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::SGT, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++  }
++}
++
++TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV") {
++  FEXCore::IR::IREmitter* Emit = Thread->OpDispatcher.get();
++
++  SECTION("TestNZ/TestZ EQ/NEQ self-test and single-bit masks across 8..64 bits") {
++    for (auto Size : {FEXCore::IR::OpSize::i32Bit, FEXCore::IR::OpSize::i64Bit}) {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_TestNZ(Size, Src, Src);
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::EQ);
++      CHECK(Jump->CompareSize == Size);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_TESTNZ));
++    }
++
++    // 8-bit TestNZ EQ becomes TestZ in ProcessBlock, then folds to tbz bit 7.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_TestNZ(FEXCore::IR::OpSize::i8Bit, Src, Emit->_InlineConstant(0x80));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTZ);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 7);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_TESTZ));
++    }
++
++    // 16-bit TestZ NEQ with bit 15.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::NEQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_TestZ(FEXCore::IR::OpSize::i16Bit, Src, Emit->_InlineConstant(0x8000));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTNZ);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 15);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_TESTZ));
++    }
++
++    // 8-bit self-test EQ must NOT fold to cbz.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_TestNZ(FEXCore::IR::OpSize::i8Bit, Src, Src);
++      });
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++  }
++
++  SECTION("TestNZ MI/PL self-test and sign-bit masks, while TestZ MI does not fold") {
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::MI, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_TestNZ(FEXCore::IR::OpSize::i8Bit, Src, Src);
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTNZ);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 7);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_TESTNZ));
++    }
++
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::PL, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_TestNZ(FEXCore::IR::OpSize::i64Bit, Src, Emit->Constant(1ULL << 63));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTZ);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 63);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_TESTNZ));
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_CONSTANT));
++    }
++
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::MI, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_TestZ(FEXCore::IR::OpSize::i8Bit, Src, Emit->_InlineConstant(0x80));
++      });
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++  }
++
++  SECTION("RmifNZCV UGE/ULT folds to tbz/tbnz and peels single-use Xor within XorSize") {
++    // Bit 0: Rotate = (64 + 0 - 1) % 64 = 63, UGE -> TSTNZ.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::UGE, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_RmifNZCV(Src, 63, 1U << 1);
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTNZ);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 0);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_RMIFNZCV));
++    }
++
++    // Bit 62: Rotate = (64 + 62 - 1) % 64 = 61, single-use Xor(64, Src, 1<<62) + ULT -> TSTNZ (inverted).
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::ULT, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        auto Inv = Emit->_Xor(FEXCore::IR::OpSize::i64Bit, Src, Emit->_InlineConstant(1ULL << 62));
++        Emit->_RmifNZCV(Inv, 61, 1U << 1);
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTNZ);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 62);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_RMIFNZCV));
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_XOR));
++    }
++
++    // Bit 40 >= OpSizeAsBits(i32Bit): must NOT peel 32-bit Xor.
++    {
++      IRBufferGuard Guard(Emit);
++      FEXCore::IR::Ref XorNode {};
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::ULT, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        XorNode = Emit->_Xor(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(1ULL << 5));
++        Emit->_RmifNZCV(XorNode, (64 + 40 - 1) % 64, 1U << 1);
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTZ);
++      CHECK(View.GetNode(Jump->Cmp1) == XorNode);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 40);
++      CHECK(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_XOR));
++    }
++
++    // InlineConstant(0) as RmifNZCV Src must NOT fold.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::UGE, [&](FEXCore::IR::Ref, FEXCore::IR::Ref) {
++        Emit->_RmifNZCV(Emit->_InlineConstant(0), 63, 1U << 1);
++      });
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++  }
++
++  SECTION("FoldBranch skips StoreRegister and emits folded ARM64 branch in JIT") {
++    IRBufferGuard Guard(Emit);
++    auto Built = BuildBranchIR(Emit, FEXCore::IR::CondClass::NEQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++      auto Masked = Emit->_And(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(1ULL << 6));
++      Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, Masked, Emit->_InlineConstant(0));
++      auto Store = Emit->_StoreRegister(Src, FEXCore::IR::OpSize::i64Bit);
++      Store.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 1).Raw;
++    });
++    (void)Built;
++
++    Thread->PassManager->Run(Emit);
++    auto View = Emit->ViewIR();
++    FEXCore::Core::DebugData DebugData {};
++    auto Compiled = Thread->CPUBackend->EmitJITCode(kTestEntryRIP, 1, true, &View, &DebugData, false);
++    const auto Lines = DisassembleSubblock(Compiled, DebugData, 0);
++
++    CHECK(std::any_of(Lines.begin(), Lines.end(), [](const fextl::string& Line) {
++      const std::string_view View(Line);
++      return View.starts_with("tbnz ") && View.find("#6,") != std::string_view::npos;
++    }));
++    CHECK_FALSE(ContainsDisasmLine(Lines, "b.ne "));
++    CHECK_FALSE(ContainsDisasmLine(Lines, "cmp "));
++  }
++}
++
++TEST_CASE_METHOD(FoldBranchTestFixture, "VExtractToGPR - SVE256 upper lanes extract from VTMP1") {
++  FEXCore::IR::IREmitter* Emit = Thread->OpDispatcher.get();
++
++  auto CompileExtract = [&](FEXCore::IR::OpSize ElementSize, uint8_t Index) {
++    IRBufferGuard Guard(Emit);
++    auto IRHeader = Emit->_IRHeader(Emit->Invalid(), kTestEntryRIP, 0, 1, 0, 0);
++    auto EntryBlock = Emit->CreateCodeNode(true, 0);
++    IRHeader.first->Blocks = Emit->WrapNode(EntryBlock);
++    Emit->SetCurrentCodeBlock(EntryBlock);
++
++    auto Vec = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i256Bit);
++    auto Extracted = Emit->_VExtractToGPR(FEXCore::IR::OpSize::i256Bit, ElementSize, Vec, Index);
++    auto Store = Emit->_StoreRegister(Extracted, FEXCore::IR::OpSize::i64Bit);
++    Store.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 0).Raw;
++    Emit->_ExitFunction(FEXCore::IR::OpSize::i64Bit, Emit->_InlineConstant(kTestEntryRIP + 1), FEXCore::IR::BranchHint::None,
++                        Emit->Invalid(), Emit->Invalid());
++
++    Thread->PassManager->Run(Emit);
++    auto View = Emit->ViewIR();
++    FEXCore::Core::DebugData DebugData {};
++    auto Compiled = Thread->CPUBackend->EmitJITCode(kTestEntryRIP, 1, true, &View, &DebugData, false);
++    return DisassembleSubblock(Compiled, DebugData, 0);
++  };
++
++  struct Case {
++    FEXCore::IR::OpSize ElementSize;
++    uint8_t Index;
++    std::string_view ExpectedOp;
++    std::string_view ExpectedSuffix;
++  };
++
++  const std::array<Case, 6> UpperCases {{
++    {FEXCore::IR::OpSize::i8Bit, 19, "umov ", "b[3]"},
++    {FEXCore::IR::OpSize::i8Bit, 31, "umov ", "b[15]"},
++    {FEXCore::IR::OpSize::i16Bit, 13, "umov ", "h[5]"},
++    {FEXCore::IR::OpSize::i32Bit, 6, "mov ", "s[2]"},
++    {FEXCore::IR::OpSize::i64Bit, 2, "mov ", "d[0]"},
++    {FEXCore::IR::OpSize::i64Bit, 3, "mov ", "d[1]"},
++  }};
++
++  const auto CompactDst = fextl::fmt::format("compact z{}.d, p0,", FEXCore::CPU::VTMP1.Idx());
++
++  for (const auto& C : UpperCases) {
++    const auto Lines = CompileExtract(C.ElementSize, C.Index);
++    const auto ExpectedMove = fextl::fmt::format("v{}.{}", FEXCore::CPU::VTMP1.Idx(), C.ExpectedSuffix);
++    CHECK(ContainsDisasmLine(Lines, CompactDst));
++    CHECK(std::any_of(Lines.begin(), Lines.end(), [&](const fextl::string& Line) {
++      const std::string_view View(Line);
++      return View.starts_with(C.ExpectedOp) && View.find(ExpectedMove) != std::string_view::npos;
++    }));
++  }
++
++  // Control: lower 128-bit lane must extract directly without compact.
++  {
++    const auto Lines = CompileExtract(FEXCore::IR::OpSize::i64Bit, 1);
++    CHECK_FALSE(ContainsDisasmLine(Lines, "compact "));
++    CHECK(ContainsDisasmLine(Lines, ".d[1]"));
++  }
++}
+diff --git a/unittests/ASM/FEX_bugs/FoldBranch.asm b/unittests/ASM/FEX_bugs/FoldBranch.asm
+new file mode 100644
+index 0000000..ec99843
+--- /dev/null
++++ b/unittests/ASM/FEX_bugs/FoldBranch.asm
+@@ -0,0 +1,239 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x0008fd3fffff7f6f"
++  }
++}
++%endif
++
++%macro check_done 1
++  %1 %%taken
++  mov r8d, 0
++  jmp %%done
++%%taken:
++  mov r8d, 1
++%%done:
++  shl rax, 1
++  or rax, r8
++%endmacro
++
++mov rax, 0
++
++; Group 1: OP_SUBNZCV(..., 0) EQ/NEQ >= 32-bit + OP_AND peeling
++mov rdx, 0x0000000100000000
++test edx, edx
++check_done je
++
++mov rdx, 0x0000000100000000
++test edx, edx
++check_done jne
++
++mov rdx, 0x0000000000000001
++test edx, edx
++check_done je
++
++mov rdx, 0x0000000100000000
++test rdx, rdx
++check_done je
++
++mov rdx, 0x0000000100000000
++test rdx, rdx
++check_done jne
++
++mov rdx, 0x0000000000000040
++test dl, 0x40
++check_done jne
++
++mov rdx, 0x00000000000000bf
++test dl, 0x40
++check_done je
++
++mov rdx, 0x0000000000004000
++test dx, 0x4000
++check_done jne
++
++mov rdx, 0x000000000000bfff
++test dx, 0x4000
++check_done je
++
++mov rdx, 0x0000000000000020
++and edx, 0x20
++mov edx, 0
++check_done jne
++
++mov rdx, 0x0000000000000000
++and edx, 0x20
++check_done jne
++
++; Group 2: OP_SUBNZCV(..., 0) MI/PL/SLT/SGE 8/16/32/64-bit
++mov rdx, 0x0000000000000080
++cmp dl, 0
++check_done jl
++
++mov rdx, 0x0000000000000080
++cmp dl, 0
++check_done jge
++
++mov rdx, 0xffffffffffffff7f
++cmp dl, 0
++check_done js
++
++mov rdx, 0xffffffffffffff7f
++cmp dl, 0
++check_done jns
++
++mov rdx, 0x0000000000008000
++cmp dx, 0
++check_done jl
++
++mov rdx, 0xffffffffffff7fff
++cmp dx, 0
++check_done jge
++
++mov rdx, 0x0000000080000000
++cmp edx, 0
++check_done jl
++
++mov rdx, 0xffffffff7fffffff
++cmp edx, 0
++check_done jge
++
++mov rdx, 0x8000000000000000
++cmp rdx, 0
++check_done jl
++
++mov rdx, 0x7fffffffffffffff
++cmp rdx, 0
++check_done jns
++
++; Group 3: OP_TESTNZ / OP_TESTZ EQ/NEQ
++mov rdx, 0x0000000000000180
++test dl, 0x80
++check_done jne
++
++mov rdx, 0x000000000000017f
++test dl, 0x80
++check_done je
++
++mov rdx, 0x0000000000018000
++test dx, 0x8000
++check_done jne
++
++mov rdx, 0x0000000000017fff
++test dx, 0x8000
++check_done je
++
++mov rdx, 0x0000000180000000
++test edx, 0x80000000
++check_done jne
++
++mov rdx, 0x000000017fffffff
++test edx, 0x80000000
++check_done je
++
++mov rdx, 0x8000000000000000
++mov rcx, 0x8000000000000000
++test rdx, rcx
++check_done jne
++
++mov rdx, 0x7fffffffffffffff
++mov rcx, 0x8000000000000000
++test rdx, rcx
++check_done je
++
++mov rdx, 0x0000000000000100
++test dl, dl
++check_done je
++
++mov rdx, 0x0000000000010000
++test dx, dx
++check_done je
++
++; Group 4: OP_TESTNZ MI/PL
++mov rdx, 0x0000000000000080
++test dl, dl
++check_done js
++
++mov rdx, 0xffffffffffffff7f
++test dl, dl
++check_done jns
++
++mov rdx, 0x0000000000008000
++test dx, dx
++check_done js
++
++mov rdx, 0xffffffffffff7fff
++test dx, dx
++check_done jns
++
++mov rdx, 0x0000000000000080
++test dl, 0x81
++check_done js
++
++mov rdx, 0x0000000000000080
++test dl, 0x81
++check_done jns
++
++mov rdx, 0xffffffffffffff7f
++test dl, 0x81
++check_done jns
++
++mov rdx, 0x0000000080000000
++test edx, 0x80000000
++check_done js
++
++mov rdx, 0x8000000000000000
++mov rcx, 0x8000000000000000
++test rdx, rcx
++check_done js
++
++; Group 5: OP_RMIFNZCV (UGE/ULT) + OP_XOR peeling
++mov rdx, 0x0000000000000001
++bt edx, 0
++check_done jc
++
++mov rdx, 0x00000000fffffffe
++bt edx, 0
++check_done jnc
++
++mov rdx, 0x0000000080000000
++bt edx, 31
++check_done jc
++
++mov rdx, 0x8000000000000000
++bt rdx, 63
++check_done jc
++
++mov rdx, 0x7fffffffffffffff
++bt rdx, 63
++check_done jc
++
++mov rdx, 0x7fffffffffffffff
++bt rdx, 63
++check_done jnc
++
++mov rdx, 0x0000000000000001
++shr edx, 1
++check_done jc
++
++mov rdx, 0x00000000fffffffe
++shr edx, 1
++check_done jc
++
++mov rdx, 0x0000000000000010
++shr edx, 5
++check_done jc
++
++mov rdx, 0x4000000000000000
++shr rdx, 63
++check_done jc
++
++mov rdx, 0x8000000000000000
++shl rdx, 1
++check_done jc
++
++mov rdx, 0x7fffffffffffffff
++shl rdx, 1
++check_done jnc
++
++hlt

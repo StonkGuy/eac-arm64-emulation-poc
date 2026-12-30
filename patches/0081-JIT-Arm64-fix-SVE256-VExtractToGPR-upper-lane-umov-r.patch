@@ -1,0 +1,33 @@
+From 33c3f63a178b6b13d976571854d7eee2357329d1 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:49:58 +0100
+Subject: [PATCH] JIT/Arm64: fix SVE256 VExtractToGPR upper-lane umov register
+
+VExtractToGPR::PerformMove passed reg (VTMP1 for the compacted upper 128-bit
+lane) as a parameter, but all four umov instructions hardcoded Vector instead of
+reg, extracting from the lower 128-bit lane instead of VTMP1.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/JIT/ALUOps.cpp | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index 7d553cd..1b51262 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -1604,10 +1604,10 @@ DEF_OP(VExtractToGPR) {
+ 
+   const auto PerformMove = [&](const ARMEmitter::VRegister reg, int index) {
+     switch (OpSize) {
+-    case IR::OpSize::i8Bit: umov<ARMEmitter::SubRegSize::i8Bit>(Dst, Vector, index); break;
+-    case IR::OpSize::i16Bit: umov<ARMEmitter::SubRegSize::i16Bit>(Dst, Vector, index); break;
+-    case IR::OpSize::i32Bit: umov<ARMEmitter::SubRegSize::i32Bit>(Dst, Vector, index); break;
+-    case IR::OpSize::i64Bit: umov<ARMEmitter::SubRegSize::i64Bit>(Dst, Vector, index); break;
++    case IR::OpSize::i8Bit: umov<ARMEmitter::SubRegSize::i8Bit>(Dst, reg, index); break;
++    case IR::OpSize::i16Bit: umov<ARMEmitter::SubRegSize::i16Bit>(Dst, reg, index); break;
++    case IR::OpSize::i32Bit: umov<ARMEmitter::SubRegSize::i32Bit>(Dst, reg, index); break;
++    case IR::OpSize::i64Bit: umov<ARMEmitter::SubRegSize::i64Bit>(Dst, reg, index); break;
+     default: LOGMAN_MSG_A_FMT("Unhandled ExtractElementSize: {}", OpSize); break;
+     }
+   };

@@ -1,0 +1,88 @@
+From e0bd27acba6a1238b181bf4b798d9cf1e78ff890 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:55:11 +0100
+Subject: [PATCH] Dispatcher,Tests: fix fast-L3 test portability, warnings, and
+ SyncCodeBufferUpdateSlow
+
+Address review feedback on fast-L3 lookup tests and code buffer sync:
+- eac-tests/l1-miss-fast-l3: pass arg/fn via child stack instead of %r11 in clone_thread_tid, align stack in naked _start before calling entry_c, guard cstack/cr > 0, and remove = {} array zero-init in verify_probe.
+- APITests/DispatcherFastLookup.cpp: move EFLAGS_CHECK_MASK and test helpers inside the preserve_all arm64 guard, include fextl/vector.h directly, and align CallRet stacks to 16 bytes.
+- CPUBackend.cpp: clear InlineJITBlockHeader before CheckCodeBufferUpdate in SyncCodeBufferUpdateSlow when HasCodeBufferUpdate is true.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/CPUBackend.cpp        |  7 +++++--
+ FEXCore/unittests/APITests/DispatcherFastLookup.cpp | 13 +++++++------
+ 2 files changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index 93b3f03..4340296 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -346,12 +346,15 @@ namespace CPU {
+   }
+ 
+   FEXCORE_PRESERVE_ALL_ATTR bool CPUBackend::SyncCodeBufferUpdateSlow() {
++    if (!HasCodeBufferUpdate()) {
++      return false;
++    }
++    // CheckCodeBufferUpdate may replace and release CurrentCodeBuffer; clear any stale block header pointer first.
++    ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
+     if (auto Prev = CheckCodeBufferUpdate()) {
+       if (ThreadState->CallRetStackBase) {
+         Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+       }
+-      // Prev may be freed once SignalHandlerRefCounter == 0; clear any stale header pointer into it.
+-      ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
+       auto lk = ThreadState->LookupCache->AcquireWriteLock();
+       ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+       return true;
+diff --git a/FEXCore/unittests/APITests/DispatcherFastLookup.cpp b/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
+index 373823c..55c9d31 100644
+--- a/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
++++ b/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
+@@ -14,11 +14,13 @@
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/fextl/memory.h>
++#include <FEXCore/fextl/vector.h>
+ 
+ #include <array>
+ #include <cstdint>
+-#include <cstring>
+ #include <optional>
++
++#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
+ #include <sys/mman.h>
+ 
+ namespace {
+@@ -164,7 +166,6 @@ constexpr uint32_t EFLAGS_CHECK_MASK = (1U << FEXCore::X86State::RFLAG_CF_RAW_LO
+                                        (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC);
+ } // namespace
+ 
+-#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
+ TEST_CASE("Dispatcher - Fast L3 exit SignalDelegatorConfig covers guard exit and miss branch") {
+   DispatcherFastLookupFixture Fixture(true);
+   const auto& Cfg = Fixture.SignalDelegator.GetConfig();
+@@ -197,8 +198,8 @@ TEST_CASE("Dispatcher - NoBlock x64 miss backward branch and fast L3 hit preserv
+   Region.Ptr[0x2002] = 0xF4;
+   Region.Ptr[0x102000] = 0xC3;
+ 
+-  std::array<uint64_t, 64> CallRet1 {};
+-  std::array<uint64_t, 64> CallRet2 {};
++  alignas(16) std::array<uint64_t, 64> CallRet1 {};
++  alignas(16) std::array<uint64_t, 64> CallRet2 {};
+   auto* Thread1 = Fixture.CreateInitializedThread(CallRet1, StackTop);
+   auto* Thread2 = Fixture.CreateInitializedThread(CallRet2, StackTop - 0x1000);
+ 
+@@ -295,8 +296,8 @@ TEST_CASE("Dispatcher - NoBlock x32 miss backward branch and fast L3 hit preserv
+   Region.Ptr[0x1001] = 0xE0;
+   Region.Ptr[0x101000] = 0xF4;
+ 
+-  std::array<uint64_t, 64> CallRet1 {};
+-  std::array<uint64_t, 64> CallRet2 {};
++  alignas(16) std::array<uint64_t, 64> CallRet1 {};
++  alignas(16) std::array<uint64_t, 64> CallRet2 {};
+   auto* Thread1 = Fixture.CreateInitializedThread(CallRet1, StackTop);
+   auto* Thread2 = Fixture.CreateInitializedThread(CallRet2, StackTop - 0x1000);
+ 

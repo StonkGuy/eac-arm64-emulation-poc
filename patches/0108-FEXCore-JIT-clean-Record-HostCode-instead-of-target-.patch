@@ -1,0 +1,25 @@
+From e44f98c43435ab724d6dfc45e4cc8342ddc5e5c6 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:09:24 +0100
+Subject: [PATCH] FEXCore/JIT: clean &Record->HostCode instead of target value
+ in ExitFunctionLink
+
+---
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 004edd3..6bffbfd 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -604,8 +604,8 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     // This case is common between calls and jumps as the thunk callsite can be left untouched.
+     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+ #ifdef ARCHITECTURE_arm64
+-    // Make memory write visible to other threads reading the same location
+-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
++    // Clean the literal-pool slot just written so other threads see the updated HostCode target.
++    asm volatile("dc cvau, %0; dsb ish" : : "r"(&Record->HostCode) : "memory");
+ #endif
+ 
+     uint32_t LdrInst = 0;
