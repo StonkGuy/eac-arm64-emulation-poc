@@ -1,0 +1,318 @@
+From 2690360c9af8efce0d62b413bc16f311ece098f6 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:07:25 +0100
+Subject: [PATCH] DiskCache, Tests: bump FormatVersion (Rev 4) and add L1 hash
+ / RSB tests
+
+Bump DiskCache::FormatVersion from Rev 3 to Rev 4 (0x8000 | (4 << 8) | 43 = 33835)
+for Track 5B+5C IR/JIT codegen changes, update LookupCache APITests for the
+L1Index hash, and add IndirectBranchRSB APITests verifying L1 hash and RSB
+call/return pairing disassembly.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |   3 +-
+ .../unittests/APITests/IndirectBranchRSB.cpp  | 217 ++++++++++++++++++
+ FEXCore/unittests/APITests/LookupCache.cpp    |  39 +++-
+ 3 files changed, 255 insertions(+), 4 deletions(-)
+ create mode 100644 FEXCore/unittests/APITests/IndirectBranchRSB.cpp
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index d094dea..e90e3c7 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -262,7 +262,8 @@ namespace DiskCache {
+   // MOV to and from FS/GS in 64-bit mode, instructions longer than 15 bytes raise #GP(0), ...).
+   // Revision 2: stop coalescing OP_PUSH/OP_POP across OP_GUESTOPCODE boundaries.
+   // Revision 3: expand DeadFlagCalculationElimination::FoldBranch and fix SVE256 VExtractToGPR upper-lane extraction.
+-  static constexpr uint16_t FormatVersion = 0x8000 | (3 << 8) | 43;
++  // Revision 4: classify OP_TESTZ, expand FoldBranch (UGT/ULE, cfinv peel, zero-extended <32b), L1 hash, and RSB pairing.
++  static constexpr uint16_t FormatVersion = 0x8000 | (4 << 8) | 43;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/unittests/APITests/IndirectBranchRSB.cpp b/FEXCore/unittests/APITests/IndirectBranchRSB.cpp
+new file mode 100644
+index 0000000..eb5121e
+--- /dev/null
++++ b/FEXCore/unittests/APITests/IndirectBranchRSB.cpp
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: MIT
++#include <catch2/catch_test_macros.hpp>
++
++#include "Interface/Context/Context.h"
++#include "Interface/Core/ArchHelpers/Arm64Emitter.h"
++#include "Interface/Core/CPUBackend.h"
++#include "Interface/Core/JIT/DebugData.h"
++#include "Interface/Core/OpcodeDispatcher.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/IR/IR.h>
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/memory.h>
++#include <FEXCore/fextl/string.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <aarch64/cpu-aarch64.h>
++#include <aarch64/disasm-aarch64.h>
++#include <aarch64/instructions-aarch64.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace {
++class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
++public:
++  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
++
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return {0, UINT64_MAX, true};
++  }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return std::nullopt;
++  }
++};
++
++struct IRBufferGuard {
++  explicit IRBufferGuard(FEXCore::IR::IREmitter* Emit_)
++    : Emit(Emit_) {
++    Emit->ReownOrClaimBuffer();
++  }
++  ~IRBufferGuard() {
++    Emit->DelayedDisownBuffer();
++  }
++  FEXCore::IR::IREmitter* Emit;
++};
++
++struct IndirectBranchTestFixture {
++  IndirectBranchTestFixture() {
++    FEXCore::Config::Initialize();
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++
++    FEXCore::HostFeatures Features {};
++    Features.DCacheLineLog2 = 4;
++    Features.ProcessFeatures.Is64BitMode = 1;
++
++    CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    CTX->SetSignalDelegator(&SignalDelegator);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++
++    Thread = CTX->CreateThread(nullptr);
++    REQUIRE(Thread != nullptr);
++  }
++
++  ~IndirectBranchTestFixture() {
++    if (Thread) {
++      CTX->DestroyThread(Thread);
++    }
++    CTX.reset();
++    FEXCore::Config::Shutdown();
++  }
++
++  fextl::vector<fextl::string> CompileExitFunction(bool Direct, FEXCore::IR::BranchHint Hint, bool WithCallReturnBlock) {
++    FEXCore::IR::IREmitter* Emit = Thread->OpDispatcher.get();
++    IRBufferGuard Guard(Emit);
++
++    constexpr uint64_t kEntryRIP = 0x10000ULL;
++    auto IRHeader = Emit->_IRHeader(Emit->Invalid(), kEntryRIP, 0, 1, 0, 0);
++    auto EntryBlock = Emit->CreateCodeNode(true, 0);
++    IRHeader.first->Blocks = Emit->WrapNode(EntryBlock);
++    Emit->SetCurrentCodeBlock(EntryBlock);
++
++    FEXCore::IR::Ref ReturnBlock {};
++    if (WithCallReturnBlock) {
++      auto ReturnPair = Emit->CreateNewCodeBlockAtEnd();
++      ReturnPair.first->EntryPoint = true;
++      ReturnPair.first->GuestEntryOffset = 4;
++      ReturnBlock = ReturnPair;
++      Emit->SetCurrentCodeBlock(ReturnBlock);
++      Emit->_ExitFunction(FEXCore::IR::OpSize::i64Bit, Emit->_InlineConstant(kEntryRIP + 8), FEXCore::IR::BranchHint::None,
++                          Emit->Invalid(), Emit->Invalid());
++      Emit->SetCurrentCodeBlock(EntryBlock);
++    }
++    FEXCore::IR::Ref NewRIP = Direct ? Emit->_InlineConstant(kEntryRIP + 0x100)
++                                     : Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
++    FEXCore::IR::Ref CallReturnAddr = WithCallReturnBlock ? Emit->Constant(kEntryRIP + 4) : Emit->Invalid();
++    FEXCore::IR::Ref CallReturnBlk = WithCallReturnBlock ? ReturnBlock : Emit->Invalid();
++    Emit->_ExitFunction(FEXCore::IR::OpSize::i64Bit, NewRIP, Hint, CallReturnAddr, CallReturnBlk);
++
++    Thread->PassManager->Run(Emit);
++    auto View = Emit->ViewIR();
++    FEXCore::Core::DebugData DebugData {};
++    auto Compiled = Thread->CPUBackend->EmitJITCode(kEntryRIP, 1, true, &View, &DebugData, false);
++    REQUIRE(!DebugData.Subblocks.empty());
++
++    const auto& Sub = DebugData.Subblocks[0];
++    REQUIRE(Sub.HostCodeSize % 4 == 0);
++
++    char Buf[512];
++    vixl::aarch64::Disassembler Disasm(Buf, sizeof(Buf));
++    vixl::aarch64::Decoder Decoder;
++    Decoder.AppendVisitor(&Disasm);
++
++    fextl::vector<fextl::string> Lines;
++    const auto* Begin = reinterpret_cast<const vixl::aarch64::Instruction*>(Compiled.BlockBegin + Sub.HostCodeOffset);
++    const auto* End = reinterpret_cast<const vixl::aarch64::Instruction*>(Compiled.BlockBegin + Sub.HostCodeOffset + Sub.HostCodeSize);
++    for (const auto* Inst = Begin; Inst < End; Inst += 4) {
++      Decoder.Decode(Inst);
++      Lines.emplace_back(Disasm.GetOutput());
++    }
++    return Lines;
++  }
++
++  FEXCore::SignalDelegator SignalDelegator {};
++  TestSyscallHandler SyscallHandler {};
++  fextl::unique_ptr<FEXCore::Context::Context> CTX;
++  FEXCore::Core::InternalThreadState* Thread {};
++};
++
++size_t CountLinesStartingWith(const fextl::vector<fextl::string>& Lines, std::string_view Prefix) {
++  return static_cast<size_t>(std::count_if(Lines.begin(), Lines.end(), [&](const fextl::string& Line) {
++    return std::string_view(Line).starts_with(Prefix);
++  }));
++}
++
++bool ContainsLineWithAll(const fextl::vector<fextl::string>& Lines, std::string_view Sub1, std::string_view Sub2) {
++  return std::any_of(Lines.begin(), Lines.end(), [&](const fextl::string& Line) {
++    const std::string_view View(Line);
++    return View.find(Sub1) != std::string_view::npos && View.find(Sub2) != std::string_view::npos;
++  });
++}
++} // namespace
++
++TEST_CASE_METHOD(IndirectBranchTestFixture, "ExitFunction - L1 hash and hardware RSB pairing") {
++  const auto Tmp2Reg = fextl::fmt::format("x{}", FEXCore::CPU::TMP2.Idx());
++  const auto Tmp4Prefix = fextl::fmt::format("eor x{}, ", FEXCore::CPU::TMP4.Idx());
++  const auto CallRetSp = fextl::fmt::format("[x{}, ", FEXCore::CPU::REG_CALLRET_SP.Idx());
++  const auto RetTmp2 = fextl::fmt::format("ret {}", Tmp2Reg);
++  const auto BrTmp2 = fextl::fmt::format("br {}", Tmp2Reg);
++  const auto BlrTmp2 = fextl::fmt::format("blr {}", Tmp2Reg);
++
++  SECTION("Direct Call pairs bl with CallReturnBlock and uses b when CallReturnBlock is invalid") {
++    {
++      const auto Lines = CompileExitFunction(/*Direct=*/true, FEXCore::IR::BranchHint::Call, /*WithCallReturnBlock=*/false);
++      CHECK(CountLinesStartingWith(Lines, "adr ") == 1);
++      CHECK(ContainsLineWithAll(Lines, "stp xzr, xzr, ", CallRetSp));
++      CHECK(CountLinesStartingWith(Lines, "b ") == 1);
++      CHECK(CountLinesStartingWith(Lines, "bl ") == 0);
++    }
++
++    {
++      const auto Lines = CompileExitFunction(/*Direct=*/true, FEXCore::IR::BranchHint::Call, /*WithCallReturnBlock=*/true);
++      CHECK(CountLinesStartingWith(Lines, "adr ") == 2);
++      CHECK(CountLinesStartingWith(Lines, "bl ") == 1);
++      CHECK(CountLinesStartingWith(Lines, "b ") == 0);
++    }
++  }
++
++  SECTION("Indirect Call hashes L1 and uses br when CallReturnBlock is invalid") {
++    {
++      const auto Lines = CompileExitFunction(/*Direct=*/false, FEXCore::IR::BranchHint::Call, /*WithCallReturnBlock=*/false);
++      CHECK(ContainsLineWithAll(Lines, Tmp4Prefix, "lsr #13"));
++      CHECK(CountLinesStartingWith(Lines, "adr ") == 1);
++      CHECK(ContainsLineWithAll(Lines, "stp xzr, xzr, ", CallRetSp));
++      CHECK(CountLinesStartingWith(Lines, BrTmp2) == 1);
++      CHECK(CountLinesStartingWith(Lines, BlrTmp2) == 0);
++    }
++
++    {
++      const auto Lines = CompileExitFunction(/*Direct=*/false, FEXCore::IR::BranchHint::Call, /*WithCallReturnBlock=*/true);
++      CHECK(ContainsLineWithAll(Lines, Tmp4Prefix, "lsr #13"));
++      CHECK(CountLinesStartingWith(Lines, "adr ") == 2);
++      CHECK(CountLinesStartingWith(Lines, BlrTmp2) == 1);
++      CHECK(CountLinesStartingWith(Lines, BrTmp2) == 0);
++    }
++  }
++
++  SECTION("Indirect Return uses ret only on CallRetSP match and br on L1/dispatcher fallback") {
++    const auto Lines = CompileExitFunction(/*Direct=*/false, FEXCore::IR::BranchHint::Return, /*WithCallReturnBlock=*/false);
++    REQUIRE(!Lines.empty());
++    CHECK(ContainsLineWithAll(Lines, Tmp4Prefix, "lsr #13"));
++    CHECK(CountLinesStartingWith(Lines, "cbnz ") == 1);
++    CHECK(CountLinesStartingWith(Lines, RetTmp2) == 1);
++    CHECK(CountLinesStartingWith(Lines, BrTmp2) == 1);
++    CHECK(std::string_view(Lines.back()).starts_with(BrTmp2));
++  }
++
++  SECTION("Indirect Jump hashes L1 and ends with br") {
++    const auto Lines = CompileExitFunction(/*Direct=*/false, FEXCore::IR::BranchHint::None, /*WithCallReturnBlock=*/false);
++    REQUIRE(!Lines.empty());
++    CHECK(ContainsLineWithAll(Lines, Tmp4Prefix, "lsr #13"));
++    CHECK(CountLinesStartingWith(Lines, RetTmp2) == 0);
++    CHECK(CountLinesStartingWith(Lines, BlrTmp2) == 0);
++    CHECK(std::string_view(Lines.back()).starts_with(BrTmp2));
++  }
++}
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index d598c52..e35d4e2 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -72,8 +72,10 @@ struct LookupCacheTestFixture {
+ 
+   bool HasL1Entry(uint64_t GuestAddress, uintptr_t ExpectedHost = 0) const {
+     const auto Mask = Cache()->GetScaledL1PointerMask() >> 4;
++    const auto ExpectedIndex = (GuestAddress ^ (GuestAddress >> 13)) & Mask;
++    REQUIRE(Cache()->L1Index(GuestAddress) == ExpectedIndex);
+     const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Cache()->GetL1Pointer());
+-    const auto& Entry = L1[GuestAddress & Mask];
++    const auto& Entry = L1[ExpectedIndex];
+     if (Entry.GuestCode != GuestAddress) {
+       return false;
+     }
+@@ -99,8 +101,8 @@ struct LookupCacheTestFixture {
+   // Add a mapping and populate both L1 and L2 (by triggering an L1 collision then looking up through L3).
+   void InsertAndCacheInL1L2(uint64_t GuestAddress, std::span<const uint64_t> CodePages, uintptr_t HostAddress) {
+     Cache()->AddBlockMapping(Thread, GuestAddress, CodePages, reinterpret_cast<void*>(HostAddress));
+-    // Evict GuestAddress from L1 using an address aliasing to the same L1 slot across all L1 sizes (MAX_L1_ENTRIES = 1 << 20).
+-    const uint64_t CollidingAddress = GuestAddress ^ (1ULL << 20);
++    // Evict GuestAddress from L1 using an address aliasing to the same (Addr ^ (Addr >> 13)) & Mask slot across all L1 sizes.
++    const uint64_t CollidingAddress = GuestAddress ^ (1ULL << 33);
+     const std::array<uint64_t, 1> CollidingPages {CollidingAddress & ~0xFFFULL};
+     Cache()->AddBlockMapping(Thread, CollidingAddress, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+     REQUIRE(Cache()->FindBlock(Thread, GuestAddress) == HostAddress);
+@@ -225,3 +227,34 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
+   }
+   CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+ }
++
++TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - L1Index hash avoids 8KiB alignment aliasing") {
++  // Addresses separated by 8 KiB (MIN_L1_ENTRIES = 8192) previously all aliased to slot 0.
++  // With (Addr ^ (Addr >> 13)) & Mask, all 16 map to distinct L1 slots simultaneously.
++  constexpr uint64_t BaseGuest = 0x10000ULL;
++  for (size_t i = 0; i < 16; ++i) {
++    const uint64_t Guest = BaseGuest + i * 0x2000ULL;
++    const std::array<uint64_t, 1> Pages {Guest & ~0xFFFULL};
++    Cache()->AddBlockMapping(Thread, Guest, Pages, reinterpret_cast<void*>(0x600000ULL + i * 0x100));
++  }
++
++  for (size_t i = 0; i < 16; ++i) {
++    const uint64_t Guest = BaseGuest + i * 0x2000ULL;
++    const uintptr_t ExpectedHost = 0x600000ULL + i * 0x100;
++    CHECK(HasL1Entry(Guest, ExpectedHost));
++    CHECK(Cache()->FindBlock(Thread, Guest) == ExpectedHost);
++  }
++
++  // Verify hash identity and non-aliasing at 1<<13 vs aliasing at 1<<33.
++  CHECK(Cache()->L1Index(BaseGuest) != Cache()->L1Index(BaseGuest ^ (1ULL << 13)));
++  CHECK(Cache()->L1Index(BaseGuest) == Cache()->L1Index(BaseGuest ^ (1ULL << 33)));
++
++  // Range invalidation clears the matching L1 entries via L1Index.
++  CHECK(Cache()->InvalidateCacheRange(BaseGuest, 0x2000ULL * 4));
++  for (size_t i = 0; i < 4; ++i) {
++    CHECK_FALSE(HasL1Entry(BaseGuest + i * 0x2000ULL));
++  }
++  for (size_t i = 4; i < 16; ++i) {
++    CHECK(HasL1Entry(BaseGuest + i * 0x2000ULL, 0x600000ULL + i * 0x100));
++  }
++}

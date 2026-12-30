@@ -1,0 +1,197 @@
+From 341e1aa562a0503a361fde6a3fc534e328947079 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:17:57 +0100
+Subject: [PATCH] Utils/ThreadPoolAllocator: multi-reclaim expired buffers and
+ decommit excess idle allocations
+
+---
+ FEXCore/Source/Interface/Core/Frontend.h      |  2 +-
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  |  2 +-
+ FEXCore/Source/Interface/IR/IntrusiveIRList.h |  2 +-
+ .../FEXCore/Utils/ThreadPoolAllocator.h       | 75 +++++++++++--------
+ 4 files changed, 45 insertions(+), 36 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 8b13a0f..37a8232 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -144,7 +144,7 @@ private:
+ 
+   static constexpr size_t DefaultDecodedBufferSize = 0x10000;
+   FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
+-  Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
++  Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 2000, 200> PoolObject;
+   size_t DecodedSize {};
+   uint64_t TotalInstructions {};
+   uint64_t CurrentCodePage {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 19268c3..3789330 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -111,7 +111,7 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
+-  Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
++  Utils::PoolBufferWithTimedRetirement<uint8_t*, 2000, 200> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+ 
+diff --git a/FEXCore/Source/Interface/IR/IntrusiveIRList.h b/FEXCore/Source/Interface/IR/IntrusiveIRList.h
+index 854855c..d4dd43b 100644
+--- a/FEXCore/Source/Interface/IR/IntrusiveIRList.h
++++ b/FEXCore/Source/Interface/IR/IntrusiveIRList.h
+@@ -134,7 +134,7 @@ public:
+   }
+ 
+ private:
+-  Utils::PoolBufferWithTimedRetirement<uintptr_t, 5000, 500> PoolObject;
++  Utils::PoolBufferWithTimedRetirement<uintptr_t, 2000, 200> PoolObject;
+ };
+ 
+ class IRListView final {
+diff --git a/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h b/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
+index 69e410c..e52d62b 100644
+--- a/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
++++ b/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
+@@ -204,7 +204,8 @@ public:
+    *
+    * Pool allocator will not attempt to reclaim client owned buffers, would be unsafe to do so.
+    */
+-  constexpr static std::chrono::duration DURATION {std::chrono::seconds(5)};
++  constexpr static std::chrono::duration DURATION {std::chrono::seconds(2)};
++  constexpr static size_t MAX_WARM_UNCLAIMED_BUFFERS = 2;
+ 
+ protected:
+   IntrusivePooledAllocator() = default;
+@@ -221,7 +222,6 @@ protected:
+       for (auto it = ClaimedBuffers.begin(); it != ClaimedBuffers.end();) {
+         // 1) Can't take anything that the client has still claimed
+         // 2) Needs to still be last used beyond our time threshold
+-        // 3) Only take the oldest buffer
+         if ((*it)->CurrentClientOwnedFlag->load() == ClientFlags::FLAG_DISOWNED) {
+           auto UsedTime = (*it)->LastUsed.load(std::memory_order_relaxed);
+           if ((Now - UsedTime) >= DURATION) {
+@@ -241,10 +241,10 @@ protected:
+       }
+     }
+ 
+-    // Find an unclaimed buffer that is >= Size and Free up to one unclaimed buffer that has expired
++    // Find an unclaimed buffer that is >= Size and reclaim expired excess unclaimed buffers
+     {
+       // Walk all the allocations and find a buffer that fits
+-      for (auto it = UnclaimedBuffers.begin(); it != BuffersEnd; ++it) {
++      for (auto it = UnclaimedBuffers.begin(); it != UnclaimedBuffers.end(); ++it) {
+         if ((*it)->Size == Size) {
+           BestFit = it;
+           break;
+@@ -256,40 +256,32 @@ protected:
+       }
+ 
+       // If we didn't have an exact fit then use an unsized fit
+-      if (BestFit == BuffersEnd) {
++      if (BestFit == UnclaimedBuffers.end()) {
+         BestFit = UnsizedFit;
+       }
+ 
+-      // Free up to one unclaimed buffer that has expired
+-      {
+-        std::chrono::time_point<ClockType> LRUTime {};
+-        ContainerType::iterator LastUsed = BuffersEnd;
+-
+-        // Walk all the allocations and find a buffer to erase
+-        for (auto it = UnclaimedBuffers.begin(); it != UnclaimedBuffers.end(); ++it) {
+-          // Ensure that the LRU value is past our duration threshold and isn't the one we are claiming
+-          // Also only select a single memory region
+-          if (it != BestFit) {
+-            auto UsedTime = (*it)->LastUsed.load(std::memory_order_relaxed);
+-            if ((Now - UsedTime) >= DURATION && UsedTime > LRUTime) {
+-              LastUsed = it;
+-              LRUTime = UsedTime;
+-            }
+-          }
+-        }
++      MemoryBuffer* Chosen = nullptr;
++      if (BestFit != UnclaimedBuffers.end()) {
++        Chosen = *BestFit;
++        UnclaimedBuffers.erase(BestFit);
++      }
+ 
+-        // If we found a buffer then free it
+-        if (LastUsed != BuffersEnd) {
+-          Free((*LastUsed)->Ptr, (*LastUsed)->Size);
+-          delete *LastUsed;
+-          UnclaimedBuffers.erase(LastUsed);
++      // Free all expired unclaimed buffers above MAX_WARM_UNCLAIMED_BUFFERS
++      if (UnclaimedBuffers.size() > MAX_WARM_UNCLAIMED_BUFFERS) {
++        for (auto it = UnclaimedBuffers.begin(); it != UnclaimedBuffers.end() && UnclaimedBuffers.size() > MAX_WARM_UNCLAIMED_BUFFERS;) {
++          auto UsedTime = (*it)->LastUsed.load(std::memory_order_relaxed);
++          if ((Now - UsedTime) >= DURATION) {
++            Free((*it)->Ptr, (*it)->Size);
++            delete *it;
++            it = UnclaimedBuffers.erase(it);
++          } else {
++            ++it;
++          }
+         }
+       }
+ 
+-      if (BestFit != UnclaimedBuffers.end()) {
+-        MemoryBuffer* Buffer = *BestFit;
+-        UnclaimedBuffers.erase(BestFit);
+-        return ClaimedBuffers.emplace(ClaimedBuffers.end(), Buffer);
++      if (Chosen) {
++        return ClaimedBuffers.emplace(ClaimedBuffers.end(), Chosen);
+       }
+     }
+ 
+@@ -299,9 +291,14 @@ protected:
+   }
+ 
+   void UnclaimBufferImpl(ContainerType::iterator Buffer) {
+-    (*Buffer)->CurrentClientOwnedFlag = nullptr;
+-    UnclaimedBuffers.emplace_back(*Buffer);
++    MemoryBuffer* Buf = *Buffer;
++    Buf->CurrentClientOwnedFlag = nullptr;
++    Buf->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
++    UnclaimedBuffers.emplace_back(Buf);
+     ClaimedBuffers.erase(Buffer);
++    if (UnclaimedBuffers.size() > MAX_WARM_UNCLAIMED_BUFFERS) {
++      Decommit(Buf->Ptr, Buf->Size);
++    }
+   }
+ 
+   void FreeAllBuffers() {
+@@ -350,6 +347,8 @@ private:
+    * @param Size buffer size
+    */
+   virtual void Free(void* Ptr, size_t Size) = 0;
++
++  virtual void Decommit(void* Ptr, size_t Size) {}
+ };
+ 
+ /**
+@@ -399,6 +398,10 @@ private:
+     FEXCore::Allocator::VirtualFree(Ptr, Size);
+   }
+ 
++  void Decommit(void* Ptr, size_t Size) override {
++    FEXCore::Allocator::VirtualDontNeed(Ptr, Size);
++  }
++
+   const char* Name {};
+ };
+ 
+@@ -435,6 +438,12 @@ private:
+     FEXCore::Allocator::VirtualFree(Ptr, Size);
+   }
+ 
++  void Decommit(void* Ptr, size_t Size) override {
++    if (Size > FEXCore::Utils::FEX_PAGE_SIZE) {
++      FEXCore::Allocator::VirtualDontNeed(Ptr, Size - FEXCore::Utils::FEX_PAGE_SIZE);
++    }
++  }
++
+   const char* Name {};
+ };
+ 

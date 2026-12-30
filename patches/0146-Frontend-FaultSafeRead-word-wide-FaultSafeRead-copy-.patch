@@ -1,0 +1,249 @@
+From 85e81c96e4a5d79e6914b418f56ab72b56d3c552 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:14:59 +0100
+Subject: [PATCH] Frontend/FaultSafeRead: word-wide FaultSafeRead copy and
+ 64-byte decoder prefetch buffer
+
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp | 94 +++++++++++++++++++---
+ FEXCore/Source/Interface/Core/Frontend.h   |  8 ++
+ FEXCore/Source/Utils/FaultSafeRead.cpp     | 37 ++++++---
+ 3 files changed, 117 insertions(+), 22 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 0d0649f..6e87c67 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -157,12 +157,62 @@ uint8_t Decoder::ReadByte() {
+   return *Byte;
+ }
+ 
++bool Decoder::RefillFetchBuffer(uint64_t GuestAddr, uintptr_t HostAddr) {
++  if (Thread->CurrentFrame->State.Dr7) [[unlikely]] {
++    return false;
++  }
++
++  const size_t GuestPageRem = FEXCore::Utils::FEX_PAGE_SIZE - (GuestAddr & ~FEXCore::Utils::FEX_PAGE_MASK);
++  const size_t HostPageRem = FEXCore::Utils::FEX_PAGE_SIZE - (HostAddr & ~FEXCore::Utils::FEX_PAGE_MASK);
++  size_t Want = std::min<size_t>({FETCH_BUF_SIZE, GuestPageRem, HostPageRem});
++  if (GuestAddr > UINT64_MAX - Want) {
++    Want = static_cast<size_t>(UINT64_MAX - GuestAddr);
++    if (Want == 0) {
++      FetchLen = 0;
++      return false;
++    }
++  }
++  if (HostAddr > UINTPTR_MAX - Want) {
++    Want = static_cast<size_t>(UINTPTR_MAX - HostAddr);
++    if (Want == 0) {
++      FetchLen = 0;
++      return false;
++    }
++  }
++
++  if (CheckRangeExecutable(GuestAddr, Want) != static_cast<int32_t>(Want)) {
++    FetchLen = 0;
++    return false;
++  }
++  if (!FEXCore::Utils::FaultSafeRead::Copy(FetchBuf, reinterpret_cast<const void*>(HostAddr), Want)) {
++    FetchLen = 0;
++    return false;
++  }
++
++  FetchGuestBase = GuestAddr;
++  FetchHostBase = HostAddr;
++  FetchLen = static_cast<uint32_t>(Want);
++  return true;
++}
++
+ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+-  uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
++  const uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
++  const uintptr_t HostAddress = reinterpret_cast<uintptr_t>(&InstStream.AdjustedInstStream[InstructionSize + Offset]);
++
++  if (Thread->CurrentFrame->State.Dr7 == 0) [[likely]] {
++    const uint64_t BufOff = ByteAddress - FetchGuestBase;
++    if (BufOff < FetchLen && HostAddress == FetchHostBase + BufOff) [[likely]] {
++      return FetchBuf[BufOff];
++    }
++    if (RefillFetchBuffer(ByteAddress, HostAddress)) {
++      return FetchBuf[0];
++    }
++  }
++
+   uint8_t Byte;
+   // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
+   if (CheckRangeExecutable(ByteAddress, 1) == 1 &&
+-      FEXCore::Utils::FaultSafeRead::Copy(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Offset], 1)) {
++      FEXCore::Utils::FaultSafeRead::Copy(&Byte, reinterpret_cast<const void*>(HostAddress), 1)) {
+     return Byte;
+   } else {
+     return std::nullopt;
+@@ -188,16 +238,35 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+     HitInstructionLengthLimit = true;
+     Res = 0;
+   } else {
+-    ReadableSize = CheckRangeExecutable(Address, Size);
+-    // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
+-    // A read that faults counts as no byte of the field read.
+-    if (ReadableSize == Size && !FEXCore::Utils::FaultSafeRead::Copy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size)) {
+-      ReadableSize = 0;
++    const uintptr_t HostAddress = reinterpret_cast<uintptr_t>(&InstStream.AdjustedInstStream[InstructionSize]);
++    bool ReadFromCache = false;
++    if (Thread->CurrentFrame->State.Dr7 == 0) [[likely]] {
++      const uint64_t BufOff = Address - FetchGuestBase;
++      if (BufOff < FetchLen && (FetchLen - BufOff) >= Size && HostAddress == FetchHostBase + BufOff) [[likely]] {
++        memcpy(&Res, &FetchBuf[BufOff], Size);
++        ReadableSize = Size;
++        ReadFromCache = true;
++      } else if (((Address ^ (Address + Size - 1)) & FEXCore::Utils::FEX_PAGE_MASK) == 0 &&
++                 ((HostAddress ^ (HostAddress + Size - 1)) & FEXCore::Utils::FEX_PAGE_MASK) == 0 &&
++                 RefillFetchBuffer(Address, HostAddress) && FetchLen >= Size) {
++        memcpy(&Res, FetchBuf, Size);
++        ReadableSize = Size;
++        ReadFromCache = true;
++      }
+     }
+-    if (ReadableSize != Size) {
+-      HitNonExecutableRange = true;
+-      // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+-      Res = 0;
++
++    if (!ReadFromCache) {
++      ReadableSize = CheckRangeExecutable(Address, Size);
++      // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
++      // A read that faults counts as no byte of the field read.
++      if (ReadableSize == Size && !FEXCore::Utils::FaultSafeRead::Copy(&Res, reinterpret_cast<const void*>(HostAddress), Size)) {
++        ReadableSize = 0;
++      }
++      if (ReadableSize != Size) {
++        HitNonExecutableRange = true;
++        // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
++        Res = 0;
++      }
+     }
+   }
+ 
+@@ -1597,6 +1666,7 @@ void Decoder::PruneInlinedBranchDataMasks() {
+ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
+   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
++  FetchLen = 0;
+ 
+   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
+     bool Pausing = false;
+@@ -1639,6 +1709,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ 
+       // Do a bit of pointer math to figure out where we are in code
+       InstStream = AdjustAddrForSpecialRegion(_InstStream, EntryPoint, RIPToDecode);
++      FetchLen = 0;
+     } else if (BlockResume != -1) {
+       BlockIt = BlockInfo.Blocks.begin() + BlockResume;
+       BlockResume = -1;
+@@ -1819,6 +1890,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   Paused = false;
+   BlockResume = -1;
+   DecodedSize = 0;
++  FetchLen = 0;
+   if (MaxInst == 0) {
+     MaxInst = CTX->Config.MaxInstPerBlock;
+   }
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 6d279b2..8b13a0f 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -92,6 +92,7 @@ public:
+ 
+   void ResetExecutableRangeCache() {
+     ExecutableRangeBase = ExecutableRangeEnd = 0;
++    FetchLen = 0;
+   }
+ 
+   uint64_t ExecutableRangeEpochSeen {};
+@@ -126,6 +127,7 @@ private:
+   // Size: Returns Size if able to decode all bytes.
+   // Negative: Number of bytes that failed to decode.
+   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
++  bool RefillFetchBuffer(uint64_t GuestAddr, uintptr_t HostAddr);
+ 
+   uint8_t ReadByte();
+   std::optional<uint8_t> PeekByte(uint8_t Offset);
+@@ -161,6 +163,12 @@ private:
+   uint64_t ExecutableRangeBase {};
+   uint64_t ExecutableRangeEnd {};
+   bool ExecutableRangeWritable {};
++
++  static constexpr size_t FETCH_BUF_SIZE = 64;
++  uint8_t FetchBuf[FETCH_BUF_SIZE] {};
++  uint64_t FetchGuestBase {};
++  uintptr_t FetchHostBase {};
++  uint32_t FetchLen {};
+   bool HitNonExecutableRange {};
+   bool HitInstructionLengthLimit {};
+   bool HitBadRelocation {};
+diff --git a/FEXCore/Source/Utils/FaultSafeRead.cpp b/FEXCore/Source/Utils/FaultSafeRead.cpp
+index 33efc6c..05a402e 100644
+--- a/FEXCore/Source/Utils/FaultSafeRead.cpp
++++ b/FEXCore/Source/Utils/FaultSafeRead.cpp
+@@ -5,35 +5,50 @@
+ 
+ namespace FEXCore::Utils::FaultSafeRead {
+ #if defined(ARCHITECTURE_arm64) && !defined(_WIN32)
+-// Returns 0 when every byte was copied. When the load faults, the frontend's SIGSEGV handler returns from here with
+-// a non-zero x0 (see IsFaultLocation).
++// Returns 0 when every byte was copied. When a load faults, the frontend's SIGSEGV handler returns from here with
++// a non-zero x0 (see IsFaultLocation). Only x0-x3 are touched so lr (x30) and sp remain intact for fault return.
+ __attribute__((naked)) static size_t CopyImpl(void* Dest, const void* Src, size_t Size) {
+   __asm volatile(R"(
+-  // Early exit if a copy of size zero.
+-  cbz x2, 2f;
++  .globl FEXCore_FaultSafeRead_Begin
++  FEXCore_FaultSafeRead_Begin:
++    cmp x2, 8;
++    b.lo 2f;
+ 
+   1:
+-  .globl FEXCore_FaultSafeRead_FaultInst
+-  FEXCore_FaultSafeRead_FaultInst:
+-    ldrb w3, [x1], 1; // <- This line can fault.
++    ldr x3, [x1], 8; // <- Can fault.
++    str x3, [x0], 8;
++    sub x2, x2, 8;
++    cmp x2, 8;
++    b.hs 1b;
++
++  2:
++    cbz x2, 4f;
++
++  3:
++    ldrb w3, [x1], 1; // <- Can fault.
+     strb w3, [x0], 1;
+     sub x2, x2, 1;
+-    cbnz x2, 1b;
+-2:
++    cbnz x2, 3b;
++
++  .globl FEXCore_FaultSafeRead_End
++  FEXCore_FaultSafeRead_End:
++  4:
+     mov x0, 0;
+     ret;
+   )" ::
+                    : "memory");
+ }
+ 
+-extern "C" uint64_t FEXCore_FaultSafeRead_FaultInst;
++extern "C" const uint8_t FEXCore_FaultSafeRead_Begin[];
++extern "C" const uint8_t FEXCore_FaultSafeRead_End[];
+ 
+ bool Copy(void* Dest, const void* Src, size_t Size) {
+   return CopyImpl(Dest, Src, Size) == 0;
+ }
+ 
+ bool IsFaultLocation(uint64_t PC) {
+-  return reinterpret_cast<void*>(PC) == &FEXCore_FaultSafeRead_FaultInst;
++  return PC >= reinterpret_cast<uintptr_t>(FEXCore_FaultSafeRead_Begin) &&
++         PC < reinterpret_cast<uintptr_t>(FEXCore_FaultSafeRead_End);
+ }
+ #else
+ bool Copy(void* Dest, const void* Src, size_t Size) {

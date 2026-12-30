@@ -1,0 +1,58 @@
+From 5570155f85b10f0f4672666493e458f0111f1912 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:23:36 +0100
+Subject: [PATCH] JIT/Core: mask signals across Arm64JITCore GetLatest and zero
+ child DeferredSignalRefCount before InitializeCompiler
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp    |  3 +--
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp | 11 +++++++++++
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 675ae96..2714eb9 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -436,11 +436,10 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
+ 
+   // Set up the thread manager state
+   Thread->CurrentFrame->Thread = Thread;
++  Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
+ 
+   InitializeCompiler(Thread);
+ 
+-  Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
+-
+   if (Config.BlockJITNaming() || Config.GlobalJITNaming() || Config.LibraryJITNaming()) {
+     // Allocate a JIT symbol buffer only if enabled.
+     Thread->SymbolBuffer = JITSymbols::AllocateBuffer();
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 6491236..15464c6 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -30,6 +30,7 @@ $end_info$
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/LongJump.h>
+ #include <FEXCore/Utils/Profiler.h>
++#include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/Telemetry.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+@@ -678,7 +679,17 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
+   }
+ 
++#ifndef _WIN32
++  {
++    // Mask async signals on the calling OS thread (CreateThread may run on a parent thread
++    // constructing a child ThreadState, so guarding ThreadState's DeferredSignalRefCount would
++    // not defer signals on the caller) while acquiring SharedCodeBufferManager::Lock.
++    FEXCore::ScopedSignalMasker SignalMask {~0ULL};
++    CurrentCodeBuffer = SharedCodeBuffers.GetLatest(CurrentCodeBufferGeneration);
++  }
++#else
+   CurrentCodeBuffer = SharedCodeBuffers.GetLatest(CurrentCodeBufferGeneration);
++#endif
+   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
+ }
+ 

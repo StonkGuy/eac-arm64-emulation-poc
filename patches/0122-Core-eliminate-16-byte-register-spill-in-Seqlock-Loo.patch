@@ -1,0 +1,100 @@
+From 7c615b92222978b75bac7c6990bf12327183f868 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:59:01 +0100
+Subject: [PATCH] Core: eliminate 16-byte register spill in Seqlock
+ LookupExistingBlockFast
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp | 54 ++++++++++++++++++++------
+ 1 file changed, 43 insertions(+), 11 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index b3f821c..04d70e1 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1081,26 +1081,58 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
+     return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
+   }
+ 
+-  bool Contended = false;
+-  const uintptr_t Host = Thread->LookupCache->Shared->LookupFastL3Seqlock(GuestRIP, Contended);
++  const uint64_t Seq1 = Thread->LookupCache->Shared->FastL3Seq.load(std::memory_order_acquire);
++  if (Seq1 & 1ULL) {
++    const uint32_t WakeFlags = COLD_DO_LOOKUP | (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U);
++    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
++  }
++
++  uintptr_t Host = 0;
++  {
++    auto* Shared = Thread->LookupCache->Shared;
++    auto* Slots = Shared->FastL3Data.load(std::memory_order_relaxed);
++    const size_t Mask = Shared->FastL3Mask.load(std::memory_order_relaxed);
++    if (Slots) {
++      size_t Idx = LookupCache::GuestToHostMap::FastL3Hash(GuestRIP) & Mask;
++      size_t Rem = Mask + 1;
++      do {
++        auto& Slot = Slots[Idx];
++        const uintptr_t SlotHost = std::atomic_ref<uintptr_t>(Slot.HostCode).load(std::memory_order_relaxed);
++        if (SlotHost == 0) {
++          break;
++        }
++        const uint64_t SlotGuest = std::atomic_ref<uint64_t>(Slot.GuestAddr).load(std::memory_order_relaxed);
++        if (SlotGuest == GuestRIP) {
++          Host = SlotHost;
++          break;
++        }
++        Idx = (Idx + 1) & Mask;
++      } while (--Rem != 0);
++    }
++  }
++
++  // Reload Thread/CTX/Shared after probe loop so no extra registers stay live across FastL3 probing.
++  std::atomic_thread_fence(std::memory_order_acquire);
++  auto* ReloadThread = Frame->Thread;
++  auto* ReloadCTX = static_cast<ContextImpl*>(ReloadThread->CTX);
++  const uint64_t Seq2 = ReloadThread->LookupCache->Shared->FastL3Seq.load(std::memory_order_relaxed);
++  const uint32_t WakeFlags = ReloadCTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U;
+ 
+-  const uint32_t WakeFlags = CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U;
+-  if (Contended) {
+-    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
++  if (Seq1 != Seq2) {
++    return LookupExistingBlockColdTail(ReloadCTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
+   }
+ 
+   if (Host == 0) {
+     if (WakeFlags != 0) {
+-      return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
++      return LookupExistingBlockColdTail(ReloadCTX, Frame, GuestRIP, 0, WakeFlags);
+     }
+     return 0;
+   }
+ 
+-  // Reload Cache after probe loop so no pointer stays live across FastL3 probing.
+-  auto* Cache = Frame->Thread->LookupCache.get();
++  auto* Cache = ReloadThread->LookupCache.get();
+   const auto& Known = Cache->KnownCachedBlocks[LookupCache::KnownBlockIndex(GuestRIP)];
+   if (Known.GuestCode != GuestRIP || Known.HostCode != Host) {
+-    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
++    return LookupExistingBlockColdTail(ReloadCTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
+   }
+ 
+   auto& L1Entry = reinterpret_cast<LookupCache::LookupCacheEntry*>(Cache->L1Pointer)[Cache->L1Index(GuestRIP)];
+@@ -1113,7 +1145,7 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
+     const auto* Pointers = reinterpret_cast<const uintptr_t*>(Cache->PagePointer);
+     const uintptr_t LocalPagePointer = Pointers[PageIndex];
+     if (!LocalPagePointer) {
+-      return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
++      return LookupExistingBlockColdTail(ReloadCTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
+     }
+     auto* BlockPointers = reinterpret_cast<LookupCache::LookupCacheEntry*>(LocalPagePointer);
+     BlockPointers[PageOffset].GuestCode = GuestRIP;
+@@ -1125,7 +1157,7 @@ ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFr
+     ExitFlags |= COLD_UPDATE_L1_STATS;
+   }
+   if (ExitFlags != 0) {
+-    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, Host, ExitFlags);
++    return LookupExistingBlockColdTail(ReloadCTX, Frame, GuestRIP, Host, ExitFlags);
+   }
+   return Host;
+ }

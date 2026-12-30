@@ -1,0 +1,664 @@
+From 2855d38ffd05a2dab62f10c4628589da4f6ed533 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:43:09 +0100
+Subject: [PATCH] DiskCache: fix fork safety, mmap leaks, Lookup snapshot race,
+ and use ForkableSharedMutex
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp        |  12 +-
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 136 ++++++++++++------
+ FEXCore/Source/Interface/Core/DiskCache.h     |  29 +++-
+ FEXCore/Source/Utils/WorkQueueThread.cpp      |  14 ++
+ .../FEXCore/Core/DiskCacheFileMapper.h        |   3 +-
+ .../include/FEXCore/Utils/WorkQueueThread.h   |   7 +
+ FEXCore/unittests/APITests/DiskCache.cpp      |  59 +++++++-
+ .../Tools/FEXInterpreter/FEXInterpreter.cpp   |   8 +-
+ 8 files changed, 209 insertions(+), 59 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 062c117..126c6ae 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -457,9 +457,6 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+ 
+ #ifndef _WIN32
+ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
+-  DiskCache.UnlockAfterFork(LiveThread, Child);
+-  Allocator::UnlockAfterFork(LiveThread, Child);
+-
+   Profiler::PostForkAction(Child);
+   if (Child) {
+     if (CodeMapWriter) {
+@@ -469,6 +466,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
+     if (Config.StrictInProcessSplitLocks) {
+       StrictSplitLockMutex = 0;
+     }
++    Allocator::UnlockAfterFork(LiveThread, true);
++    DiskCache.UnlockAfterFork(LiveThread, true);
+     CodeBufferListLock.StealAndDropActiveLocks();
+     SharedCodeBufferManager::UnlockAfterFork(true);
+     CodeInvalidationMutex.StealAndDropActiveLocks();
+@@ -476,6 +475,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
+     if (Config.StrictInProcessSplitLocks) {
+       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
+     }
++    Allocator::UnlockAfterFork(LiveThread, false);
++    DiskCache.UnlockAfterFork(LiveThread, false);
+     CodeBufferListLock.unlock();
+     SharedCodeBufferManager::UnlockAfterFork(false);
+     CodeInvalidationMutex.unlock();
+@@ -483,16 +484,15 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
+ }
+ 
+ void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+-  // Lock order: CodeInvalidationMutex -> SharedCodeBufferManager::Lock -> CodeBufferListLock -> Allocator -> StrictSplitLock -> DiskCache
++  // Lock order: CodeInvalidationMutex -> SharedCodeBufferManager::Lock -> CodeBufferListLock -> DiskCache -> Allocator -> StrictSplitLock
+   CodeInvalidationMutex.lock();
+   SharedCodeBufferManager::LockBeforeFork();
+   CodeBufferListLock.lock();
++  DiskCache.LockBeforeFork(Thread);
+   Allocator::LockBeforeFork(Thread);
+   if (Config.StrictInProcessSplitLocks) {
+     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
+   }
+-
+-  DiskCache.LockBeforeFork(Thread);
+ }
+ #endif
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 9645e1e..c0f6ea9 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -74,6 +74,7 @@ namespace DiskCache {
+   };
+ 
+   static FileMapperFunc FileMapper = nullptr;
++  static FileUnmapperFunc FileUnmapper = nullptr;
+ 
+   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
+     FileName = FOZFileName;
+@@ -138,7 +139,7 @@ namespace DiskCache {
+   }
+ 
+   bool FOZFile::ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
+-    if (FD->PRead(OutBlob.data(), OutBlob.size(), Offset) != (ssize_t)OutBlob.size()) {
++    if (!FD || FD->PRead(OutBlob.data(), OutBlob.size(), Offset) != (ssize_t)OutBlob.size()) {
+       return false;
+     }
+     return true;
+@@ -194,20 +195,44 @@ namespace DiskCache {
+       return false;
+     }
+ 
++    const ssize_t InitialCacheSize = CacheFOZ.Size();
+     File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
+-    if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1) {
+-      CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, ReadOnly ? CacheFOZ.Size() : BIG_MAPPING_SIZE));
+-      CacheFileSize = CacheFOZ.Size();
++    if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1 && InitialCacheSize >= 0) {
++      const uint64_t MapSize = ReadOnly ? static_cast<uint64_t>(InitialCacheSize) : BIG_MAPPING_SIZE;
++      if (MapSize > 0) {
++        CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, MapSize));
++        if (CacheFileMapping) {
++          CacheFileMappingSize = MapSize;
++        }
++      }
++      CacheFileSize = static_cast<uint64_t>(InitialCacheSize);
+     }
+ 
+     this->ReadOnly = ReadOnly;
+     return true;
+   }
+ 
++  IndexedDB::~IndexedDB() {
++    if (CacheFileMapping && FileUnmapper) {
++      FileUnmapper(CacheFileMapping, CacheFileMappingSize);
++      CacheFileMapping = nullptr;
++      CacheFileMappingSize = 0;
++    }
++  }
++
+   void IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
+     const uint8_t* IndexDataStart = nullptr;
+     size_t IndexDataSize = 0;
+     fextl::vector<uint8_t> Data;
++    struct ScopedIndexUnmap {
++      const uint8_t* Ptr = nullptr;
++      uint64_t Size = 0;
++      ~ScopedIndexUnmap() {
++        if (Ptr && FileUnmapper) {
++          FileUnmapper(const_cast<uint8_t*>(Ptr), Size);
++        }
++      }
++    } IndexUnmapGuard;
+ 
+     if (ReadOnly && FileMapper) {
+       const ssize_t IndexFileSize = IndexFOZ.Size();
+@@ -217,6 +242,8 @@ namespace DiskCache {
+       File::File::FileHandleType IndexFileHandle = IndexFOZ.GetHandle();
+       if (IndexFileHandle != (File::File::FileHandleType)-1) {
+         if (const uint8_t* IndexMapping = reinterpret_cast<const uint8_t*>(FileMapper(IndexFileHandle, IndexFileSize))) {
++          IndexUnmapGuard.Ptr = IndexMapping;
++          IndexUnmapGuard.Size = static_cast<uint64_t>(IndexFileSize);
+           IndexDataStart = IndexMapping + FOZ_REF_MAGIC_SIZE;
+           IndexDataSize = static_cast<size_t>(IndexFileSize) - FOZ_REF_MAGIC_SIZE;
+         }
+@@ -405,8 +432,9 @@ namespace DiskCache {
+     return true;
+   }
+ 
+-  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func) {
++  FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func, FileUnmapperFunc UnmapFunc) {
+     FileMapper = Func;
++    FileUnmapper = UnmapFunc;
+   }
+ 
+   static inline void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
+@@ -667,12 +695,30 @@ namespace DiskCache {
+     uint64_t MainEntryFootprint;
+     fextl::multimap<uint64_t, IndexEntry>::iterator MoreEntriesIt;
+     fextl::multimap<uint64_t, IndexEntry>* MapPointer = nullptr;
+-    IndexEntry* EntryUnderReview;
++    const IndexEntry* EntryUnderReview = nullptr;
++    IndexedDB* SnapDB = nullptr;
++    uint64_t SnapOffset = 0;
++    uint32_t SnapSize = 0;
++    uint32_t SnapGuestSize = 0;
++    XXH128_hash_t SnapGuestHash {};
++    std::span<const uint32_t> SnapGuestExtents {};
+     fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef;
+     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUIter;
+     uint64_t CurrentFootprint = 0;
++    auto SnapshotCandidate = [&](const IndexEntry* Entry, uint64_t Footprint) {
++      EntryUnderReview = Entry;
++      SnapDB = Entry->DB;
++      SnapOffset = Entry->Offset;
++      SnapSize = Entry->Size;
++      SnapGuestSize = Entry->GuestSize;
++      SnapGuestHash = Entry->GuestHash;
++      SnapGuestExtents = Entry->GetGuestExtents();
++      BlobRef = Entry->MemoryBlob;
++      LRUIter = Entry->LRUEntry;
++      CurrentFootprint = Footprint;
++    };
+     {
+-      std::lock_guard Guard(IndexLock);
++      std::shared_lock Guard(IndexLock);
+       auto It = Index.find(LookupKey);
+       if (It == Index.end()) {
+         // definite miss
+@@ -686,15 +732,9 @@ namespace DiskCache {
+         MoreEntriesIt = It->second.MoreEntries->begin();
+       }
+       if (MapPointer && MoreEntriesIt != It->second.MoreEntries->end()) {
+-        EntryUnderReview = &MoreEntriesIt->second;
+-        BlobRef = EntryUnderReview->MemoryBlob;
+-        LRUIter = EntryUnderReview->LRUEntry;
+-        CurrentFootprint = MoreEntriesIt->first;
++        SnapshotCandidate(&MoreEntriesIt->second, MoreEntriesIt->first);
+       } else {
+-        EntryUnderReview = &MainEntry;
+-        BlobRef = EntryUnderReview->MemoryBlob;
+-        LRUIter = EntryUnderReview->LRUEntry;
+-        CurrentFootprint = MainEntryFootprint;
++        SnapshotCandidate(&MainEntry, MainEntryFootprint);
+         TriedMainEntry = true;
+       }
+     }
+@@ -703,16 +743,13 @@ namespace DiskCache {
+     bool Advance = false;
+     while (!FoundMatchingHash) {
+       if (Advance) {
+-        std::lock_guard Guard(IndexLock);
++        std::shared_lock Guard(IndexLock);
+ 
+         EntryUnderReview = nullptr;
+         if (MapPointer && MoreEntriesIt != MapPointer->end()) {
+           // if the current footprint is also the main entry's footprint, give main entry a shot next
+           if (!TriedMainEntry && MoreEntriesIt->first == MainEntryFootprint) {
+-            EntryUnderReview = &MainEntry;
+-            BlobRef = EntryUnderReview->MemoryBlob;
+-            LRUIter = EntryUnderReview->LRUEntry;
+-            CurrentFootprint = MainEntryFootprint;
++            SnapshotCandidate(&MainEntry, MainEntryFootprint);
+             TriedMainEntry = true;
+           } else {
+             MoreEntriesIt++;
+@@ -723,30 +760,24 @@ namespace DiskCache {
+             // ran out
+             break;
+           } else {
+-            EntryUnderReview = &MainEntry;
+-            BlobRef = EntryUnderReview->MemoryBlob;
+-            LRUIter = EntryUnderReview->LRUEntry;
+-            CurrentFootprint = MainEntryFootprint;
++            SnapshotCandidate(&MainEntry, MainEntryFootprint);
+             TriedMainEntry = true;
+           }
+         }
+         if (!EntryUnderReview && MapPointer && MoreEntriesIt != MapPointer->end()) {
+-          EntryUnderReview = &MoreEntriesIt->second;
+-          BlobRef = EntryUnderReview->MemoryBlob;
+-          LRUIter = EntryUnderReview->LRUEntry;
+-          CurrentFootprint = MoreEntriesIt->first;
++          SnapshotCandidate(&MoreEntriesIt->second, MoreEntriesIt->first);
+         }
+       }
+ 
+       Advance = true;
+ 
+       // entry not backed by anything right now - todo prune..
+-      if (!EntryUnderReview->DB && !BlobRef) {
++      if (!SnapDB && !BlobRef) {
+         continue;
+       }
+ 
+       // do we have enough room in our live code to even hash GuestSize worth?
+-      if (Available < EntryUnderReview->GuestSize) {
++      if (Available < SnapGuestSize) {
+         continue;
+       }
+ 
+@@ -757,8 +788,7 @@ namespace DiskCache {
+       //   }
+       // }
+       {
+-        IndexEntry& Entry = *EntryUnderReview;
+-        const auto GuestExtents = Entry.GetGuestExtents();
++        const auto GuestExtents = SnapGuestExtents;
+         // only renew the hash if the candidate footprint is different than previous
+         if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+           XXH3_state_t HashState;
+@@ -776,12 +806,12 @@ namespace DiskCache {
+           FirstHash = false;
+         }
+ 
+-        if (XXH128_isEqual(LiveGuestHash, Entry.GuestHash)) {
++        if (XXH128_isEqual(LiveGuestHash, SnapGuestHash)) {
+           FoundMatchingHash = true;
+           break;
+         } else if (Validation) {
+-          fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
+-          if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
++          fextl::vector<uint8_t> GuestCode(SnapGuestSize);
++          if (SnapSize >= SnapGuestSize && SnapDB && SnapDB->ReadCacheBlob(SnapOffset + SnapSize - SnapGuestSize, GuestCode)) {
+             const uint8_t* CachedGuest = GuestCode.data();
+             const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
+             uint64_t DiffCount = 0;
+@@ -813,7 +843,7 @@ namespace DiskCache {
+               LogMan::Msg::IFmt("DiskCache: lookup guest hash mismatch key={}-{:x} gsize={}, ndiff={}, first diff: offset={} "
+                                 "live=[{:02x}] "
+                                 "cached=[{:02x}]",
+-                                KeyPrefix, *GuestCodeKey, Entry.GuestSize, DiffCount, DiffOffset, LiveDump, CacheDump);
++                                KeyPrefix, *GuestCodeKey, SnapGuestSize, DiffCount, DiffOffset, LiveDump, CacheDump);
+             } else {
+               LogMan::Msg::IFmt("DiskCache: guest hash mismatch but no diff?");
+             }
+@@ -826,8 +856,7 @@ namespace DiskCache {
+       return false;
+     }
+ 
+-    IndexEntry& Entry = *EntryUnderReview;
+-    const auto GuestExtents = Entry.GetGuestExtents();
++    const auto GuestExtents = SnapGuestExtents;
+     for (size_t i = 0; i + 1 < GuestExtents.size(); i += 2) {
+       if (GuestExtents[i + 1] == 0) {
+         continue;
+@@ -842,7 +871,7 @@ namespace DiskCache {
+     }
+ 
+     // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
+-    uint32_t EntrySizeWithoutGuestCode = Entry.Size - Entry.GuestSize;
++    uint32_t EntrySizeWithoutGuestCode = SnapSize - SnapGuestSize;
+     HitData.Blob.resize(EntrySizeWithoutGuestCode);
+     uint32_t BlobOffset = 0;
+     bool FoundInLRU = false;
+@@ -855,7 +884,7 @@ namespace DiskCache {
+         // LogMan::Msg::IFmt("lru hit! {}", MemoryLRUCurrentSize);
+         MemoryLRU.splice(MemoryLRU.begin(), MemoryLRU, *LRUIter);
+       }
+-    } else if (!Entry.DB->ReadCacheBlob(Entry.Offset, {HitData.Blob.data(), EntrySizeWithoutGuestCode})) {
++    } else if (!SnapDB || !SnapDB->ReadCacheBlob(SnapOffset, {HitData.Blob.data(), EntrySizeWithoutGuestCode})) {
+       return false;
+     }
+ 
+@@ -872,7 +901,7 @@ namespace DiskCache {
+       return false;
+     }
+ 
+-    if (Entry.GuestSize != Header.GuestSize || !XXH128_isEqual(Header.GuestHash, Entry.GuestHash)) {
++    if (SnapGuestSize != Header.GuestSize || !XXH128_isEqual(Header.GuestHash, SnapGuestHash)) {
+       return false;
+     }
+ 
+@@ -1320,14 +1349,33 @@ namespace DiskCache {
+ 
+ #ifndef _WIN32
+   void DiskCache::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+-    // Nothing to do for now.
++    IndexLock.lock();
++    MemoryLRULock.lock();
+   }
+ 
+   void DiskCache::UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {
+     if (Child) {
+-      // Diskcache thread is dead, just disable entirely.
+-      ReadingDiskCache = false;
++      MemoryLRULock.StealAndDropActiveLocks();
++      IndexLock.StealAndDropActiveLocks();
+       WritingDiskCache = false;
++      if (Writer) {
++        Writer->ResetAfterFork();
++        Writer.reset();
++      }
++      if (RWCacheDB) {
++        // Never retain writable cache/index FDs in child; mapped RW regions/memory LRU remain readable.
++        RWCacheDB->CloseFDsAfterFork(true);
++      }
++      for (auto& RODB : ROCacheDBs) {
++        if (RODB) {
++          RODB->CloseFDsAfterFork(RODB->HasFileMapping());
++        }
++      }
++      const bool HasReadableRW = RWCacheDB && (RWCacheDB->HasFileMapping() || MemoryLRUCurrentSize.load(std::memory_order_relaxed) > 0);
++      ReadingDiskCache = !ROCacheDBs.empty() || HasReadableRW;
++    } else {
++      MemoryLRULock.unlock();
++      IndexLock.unlock();
+     }
+   }
+ #endif
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index edf017d..b47fe52 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -9,6 +9,7 @@
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/File.h>
++#include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/WorkQueueThread.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/string.h>
+@@ -20,6 +21,7 @@
+ #include <cstring>
+ #include <stdint.h>
+ #include <mutex>
++#include <shared_mutex>
+ #include <optional>
+ #include <span>
+ #include <xxhash.h>
+@@ -186,6 +188,11 @@ namespace DiskCache {
+     bool ReadAll(fextl::vector<uint8_t>& Out); // from first blob
+     bool ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
+     bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset);
++#ifndef _WIN32
++    void CloseAfterFork() {
++      FD.reset();
++    }
++#endif
+ 
+   private:
+     static constexpr uint32_t OPEN_LOCK_TIMEOUT_MS = 100;
+@@ -197,6 +204,7 @@ namespace DiskCache {
+ 
+   class IndexedDB {
+   public:
++    ~IndexedDB();
+     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
+     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
+     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
+@@ -205,6 +213,20 @@ namespace DiskCache {
+     bool Full() const {
+       return MaxSizeReached;
+     }
++    bool HasFileMapping() const {
++      return CacheFileMapping != nullptr;
++    }
++#ifndef _WIN32
++    void CloseFDsAfterFork(bool CloseCacheFD) {
++      IndexFOZ.CloseAfterFork();
++      if (CloseCacheFD) {
++        CacheFOZ.CloseAfterFork();
++      }
++      if (CloseCacheFD && !ReadOnly) {
++        ReadOnly = true;
++      }
++    }
++#endif
+ 
+   private:
+     // stores run on the Writer, so returning quick isn't as important
+@@ -213,7 +235,8 @@ namespace DiskCache {
+ 
+     FOZFile CacheFOZ;
+     uint8_t* CacheFileMapping = nullptr;
+-    std::atomic<uint64_t> CacheFileSize;
++    uint64_t CacheFileMappingSize = 0;
++    std::atomic<uint64_t> CacheFileSize {};
+     FOZFile IndexFOZ;
+     bool ReadOnly = false;
+     bool MaxSizeReached = false;
+@@ -262,13 +285,13 @@ namespace DiskCache {
+     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
+     fextl::unique_ptr<IndexedDB> RWCacheDB;
+     Index Index;
+-    std::mutex IndexLock;
++    FEXCore::ForkableSharedMutex IndexLock;
+     bool FoundMetadata = false;
+     struct CacheStoreWorkItem;
+ 
+     struct PruneMemoryLRUWorkItem;
+     std::atomic<uint64_t> MemoryLRUCurrentSize {};
+-    std::mutex MemoryLRULock;
++    FEXCore::ForkableUniqueMutex MemoryLRULock;
+     fextl::list<MemoryLRUKey> MemoryLRU;
+ 
+     // the Writer holds references to all this stuff above and needs to be last
+diff --git a/FEXCore/Source/Utils/WorkQueueThread.cpp b/FEXCore/Source/Utils/WorkQueueThread.cpp
+index aba6408..8e59c07 100644
+--- a/FEXCore/Source/Utils/WorkQueueThread.cpp
++++ b/FEXCore/Source/Utils/WorkQueueThread.cpp
+@@ -9,6 +9,13 @@ WorkQueueThread::WorkQueueThread(FEXCore::Threads::Flags ThreadFlags, const char
+ }
+ 
+ WorkQueueThread::~WorkQueueThread() {
++#ifndef _WIN32
++  if (ForkedChild) {
++    // After fork() the worker thread no longer exists in the child and Mutex may have been left locked.
++    Thread.release();
++    return;
++  }
++#endif
+   {
+     std::unique_lock lk {Mutex};
+     Stop = true;
+@@ -20,6 +27,13 @@ WorkQueueThread::~WorkQueueThread() {
+   }
+ }
+ 
++#ifndef _WIN32
++void WorkQueueThread::ResetAfterFork() {
++  ForkedChild = true;
++  Thread.release();
++}
++#endif
++
+ void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
+   {
+     std::unique_lock lk {Mutex};
+diff --git a/FEXCore/include/FEXCore/Core/DiskCacheFileMapper.h b/FEXCore/include/FEXCore/Core/DiskCacheFileMapper.h
+index 6e32c07..fb40ecb 100644
+--- a/FEXCore/include/FEXCore/Core/DiskCacheFileMapper.h
++++ b/FEXCore/include/FEXCore/Core/DiskCacheFileMapper.h
+@@ -6,6 +6,7 @@
+ 
+ namespace FEXCore::DiskCache {
+ using FileMapperFunc = void* (*)(FEXCore::File::File::FileHandleType Handle, uint64_t MapSize);
++using FileUnmapperFunc = void (*)(void* Addr, uint64_t MapSize);
+ 
+-FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func);
++FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func, FileUnmapperFunc UnmapFunc = nullptr);
+ } // namespace FEXCore::DiskCache
+diff --git a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+index 49a6da5..eaa9efb 100644
+--- a/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
++++ b/FEXCore/include/FEXCore/Utils/WorkQueueThread.h
+@@ -23,6 +23,10 @@ public:
+ 
+   void QueueWork(fextl::unique_ptr<WorkItem> Work);
+ 
++#ifndef _WIN32
++  void ResetAfterFork();
++#endif
++
+ private:
+   // static function for the ::Thread to refer to
+   static void* ThreadEntry(void* Self) {
+@@ -35,6 +39,9 @@ private:
+   std::condition_variable CV;
+   fextl::deque<fextl::unique_ptr<WorkItem>> Queue;
+   bool Stop = false;
++#ifndef _WIN32
++  bool ForkedChild = false;
++#endif
+ 
+   fextl::unique_ptr<FEXCore::Threads::Thread> Thread;
+ };
+diff --git a/FEXCore/unittests/APITests/DiskCache.cpp b/FEXCore/unittests/APITests/DiskCache.cpp
+index e6f7614..00e1e85 100644
+--- a/FEXCore/unittests/APITests/DiskCache.cpp
++++ b/FEXCore/unittests/APITests/DiskCache.cpp
+@@ -28,6 +28,10 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <filesystem>
++#ifndef _WIN32
++#include <sys/wait.h>
++#include <unistd.h>
++#endif
+ #include <mutex>
+ #include <optional>
+ #include <string>
+@@ -100,6 +104,20 @@ void* TestFileMapper(FEXCore::File::File::FileHandleType Handle, uint64_t MapSiz
+   return Result;
+ }
+ 
++void TestFileUnmapper(void* Addr, uint64_t MapSize) {
++  if (!Addr || MapSize == 0) {
++    return;
++  }
++  std::lock_guard Lock(g_MapperMutex);
++  for (auto It = g_MappedRegions.begin(); It != g_MappedRegions.end(); ++It) {
++    if (It->Addr == Addr) {
++      ::munmap(It->Addr, It->Size);
++      g_MappedRegions.erase(It);
++      return;
++    }
++  }
++}
++
+ void UnmapTrackedFileRegions() {
+   std::lock_guard Lock(g_MapperMutex);
+   for (const auto& Region : g_MappedRegions) {
+@@ -306,7 +324,7 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
+   {
+     FEXCore::Config::Initialize();
+     ConfigureCommonDiskCacheOptions(BaseDir, "", 0);
+-    FEXCore::DiskCache::SetFileMapper(TestFileMapper);
++    FEXCore::DiskCache::SetFileMapper(TestFileMapper, TestFileUnmapper);
+ 
+     FEXCore::SignalDelegator SignalDelegator {};
+     FusedTrackingSyscallHandler SyscallHandler;
+@@ -392,7 +410,7 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
+   {
+     FEXCore::Config::Initialize();
+     ConfigureCommonDiskCacheOptions(BaseDir, "TestRODB", 1024 * 1024);
+-    FEXCore::DiskCache::SetFileMapper(TestFileMapper);
++    FEXCore::DiskCache::SetFileMapper(TestFileMapper, TestFileUnmapper);
+ 
+     FEXCore::SignalDelegator SignalDelegator {};
+     FusedTrackingSyscallHandler SyscallHandler;
+@@ -403,10 +421,12 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
+     CTX->SetSyscallHandler(&SyscallHandler);
+     REQUIRE(CTX->InitCore());
+ 
+-    // RWCacheDB (.foz) + TestRODB (.foz + _idx.foz) => at least 3 FileMapper calls.
++    // RWCacheDB (.foz) + TestRODB (.foz + _idx.foz) => at least 3 FileMapper calls,
++    // and _idx.foz must be unmapped immediately after PopulateIndex finishes.
+     {
+       std::lock_guard Lock(g_MapperMutex);
+       CHECK(g_FileMapperCalls >= 3);
++      CHECK(g_MappedRegions.size() < g_FileMapperCalls);
+     }
+ 
+     auto* Thread = CTX->CreateThread(nullptr);
+@@ -474,9 +494,40 @@ TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protectio
+     Thread->FrontendDecoder->ValidateDisownedOrFree();
+     Thread->OpDispatcher->ValidateDisownedOrFree();
+ 
++#ifndef _WIN32
++    // Verify DiskCache remains readable in forked child without deadlocking on locks or WorkQueueThread.
++    {
++      CTX->LockBeforeFork(Thread);
++      pid_t Pid = fork();
++      REQUIRE(Pid >= 0);
++      if (Pid == 0) {
++        CTX->UnlockAfterFork(Thread, /*Child=*/true);
++        {
++          auto wlk = Thread->LookupCache->AcquireWriteLock(Thread);
++          Thread->LookupCache->ClearCache(wlk);
++        }
++        CTX->CompileRIP(Thread, InlineExtentRIP);
++        const bool Ok = Thread->LookupCache->FindBlock(Thread, InlineExtentRIP) != 0;
++        CTX->DestroyThread(Thread);
++        CTX.reset();
++        _exit(Ok ? 0 : 1);
++      }
++      CTX->UnlockAfterFork(Thread, /*Child=*/false);
++      int Status = 0;
++      REQUIRE(waitpid(Pid, &Status, 0) == Pid);
++      REQUIRE(WIFEXITED(Status));
++      CHECK(WEXITSTATUS(Status) == 0);
++    }
++#endif
++
+     CTX->DestroyThread(Thread);
+     CTX.reset();
+-    FEXCore::DiskCache::SetFileMapper(nullptr);
++    {
++      // All _db.foz and _idx.foz mappings must be cleanly unmapped on teardown.
++      std::lock_guard Lock(g_MapperMutex);
++      CHECK(g_MappedRegions.empty());
++    }
++    FEXCore::DiskCache::SetFileMapper(nullptr, nullptr);
+     FEXCore::Config::Shutdown();
+     UnmapTrackedFileRegions();
+   }
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index fc2a39d..572f8ee 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -203,6 +203,12 @@ static void* DiskCacheFilemapper(FEXCore::File::File::FileHandleType Handle, uin
+   return Result;
+ }
+ 
++static void DiskCacheFileUnmapper(void* Addr, uint64_t MapSize) {
++  if (Addr && MapSize > 0) {
++    FEXCore::Allocator::munmap(Addr, MapSize);
++  }
++}
++
+ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
+   int FD {-1};
+ 
+@@ -539,7 +545,7 @@ int main(int argc, char** argv, char** const envp) {
+   // Setup Thread handlers, so FEXCore can create threads.
+   auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
+ 
+-  FEXCore::DiskCache::SetFileMapper(DiskCacheFilemapper);
++  FEXCore::DiskCache::SetFileMapper(DiskCacheFilemapper, DiskCacheFileUnmapper);
+ 
+   auto MemoryRegions = FEX::Allocator::InitMemoryRegions(Loader.Is64BitMode());
+   auto Allocator = FEX::Allocator::InitAllocator(Loader.Is64BitMode());

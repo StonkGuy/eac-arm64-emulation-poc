@@ -1,0 +1,38 @@
+From 00b25db0841679bb5949573761700e163fdad7c2 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:24:35 +0100
+Subject: [PATCH] FEXCore/LookupCache: use explicit lock token return types on
+ Acquire*Lock
+
+- Replace deduced auto return types on LookupCache::AcquireReadLock() and LookupCache::AcquireWriteLock(...) with LookupCacheReadLockToken and LookupCacheWriteLockToken (matching GuestToHostMap) so earlier in-class callers (HasBlockExecutableRange, AddBlockExecutableRange, AddBlockMapping) do not invoke a member function with deduced return type before its definition.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/LookupCache.h | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index aea1b09..e54ed23 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -439,17 +439,17 @@ public:
+   // This approach has not been fully vetted yet.
+   // Also note that L1 lookups might be inlined in the JIT Dispatcher and/or block ends.
+   [[nodiscard]]
+-  auto AcquireReadLock() {
++  LookupCacheReadLockToken AcquireReadLock() {
+     return Shared->AcquireReadLock();
+   }
+ 
+   [[nodiscard]]
+-  auto AcquireWriteLock() {
++  LookupCacheWriteLockToken AcquireWriteLock() {
+     return Shared->AcquireWriteLock();
+   }
+ 
+   [[nodiscard]]
+-  auto AcquireWriteLock(FEXCore::Core::InternalThreadState* Thread) {
++  LookupCacheWriteLockToken AcquireWriteLock(FEXCore::Core::InternalThreadState* Thread) {
+     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
+       (Thread && Thread->ThreadStats) ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
+     return Shared->AcquireWriteLock();

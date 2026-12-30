@@ -1,0 +1,320 @@
+From d785b13c077b9eea09f7bbb83fe1eaaf86055f1c Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:07:38 +0100
+Subject: [PATCH] CMake/Scripts: detect Apple Silicon MIDR_EL1 and enable LSE
+ atomics tuning
+
+---
+ CMakeLists.txt                             |  73 +++++++++---
+ FEXCore/Source/CMakeLists.txt              |   1 +
+ Scripts/aarch64_fit_native.py              | 126 +++++++++++++++++++--
+ Source/Common/CMakeLists.txt               |   1 +
+ Source/Tools/LinuxEmulation/CMakeLists.txt |   1 +
+ 5 files changed, 177 insertions(+), 25 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8976588..e4ace5f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -546,10 +546,6 @@ if (NOT TUNE_ARCH STREQUAL "generic")
+   else()
+     message(FATAL_ERROR "Trying to compile arch type '${TUNE_ARCH_STRING}' but the compiler doesn't support this")
+   endif()
+-elseif(ARCHITECTURE_arm64)
+-  # Need to always append crc
+-  check_cxx_compiler_flag("-march=armv8-a+crc" COMPILER_SUPPORTS_ARCH_TYPE)
+-  list(APPEND FEX_TUNE_COMPILE_FLAGS "-march=armv8-a+crc")
+ endif()
+ 
+ if (TUNE_CPU STREQUAL "native")
+@@ -568,7 +564,7 @@ if (TUNE_CPU STREQUAL "native")
+         "/proc/cpuinfo" "${CMAKE_CXX_COMPILER_VERSION}"
+         OUTPUT_VARIABLE AARCH64_CPU)
+ 
+-      string(STRIP ${AARCH64_CPU} AARCH64_CPU)
++      string(STRIP "${AARCH64_CPU}" AARCH64_CPU)
+ 
+       execute_process(COMMAND python3 "${PROJECT_SOURCE_DIR}/Scripts/NeedDisabledSVE.py"
+         RESULT_VARIABLE NEEDS_SVE_DISABLED)
+@@ -578,9 +574,23 @@ if (TUNE_CPU STREQUAL "native")
+         set(AARCH64_CPU "cortex-a78")
+       endif()
+ 
+-      check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
+-      if(COMPILER_SUPPORTS_CPU_TYPE)
+-        list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}")
++      if (AARCH64_CPU)
++        if (TUNE_ARCH STREQUAL "generic")
++          check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}+crc" COMPILER_SUPPORTS_CPU_CRC_TYPE)
++          if(COMPILER_SUPPORTS_CPU_CRC_TYPE)
++            list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}+crc")
++          else()
++            check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
++            if(COMPILER_SUPPORTS_CPU_TYPE)
++              list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}")
++            endif()
++          endif()
++        else()
++          check_cxx_compiler_flag("-mcpu=${AARCH64_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
++          if(COMPILER_SUPPORTS_CPU_TYPE)
++            list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${AARCH64_CPU}")
++          endif()
++        endif()
+       endif()
+     endif()
+   else()
+@@ -590,12 +600,49 @@ if (TUNE_CPU STREQUAL "native")
+     endif()
+   endif()
+ elseif (NOT TUNE_CPU STREQUAL "none")
+-  check_cxx_compiler_flag("-mcpu=${TUNE_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
+-  if(COMPILER_SUPPORTS_CPU_TYPE)
+-    list(APPEND FEX_TUNE_COMPILE_FLAGS "-mcpu=${TUNE_CPU}")
++  set(_FEX_SELECTED_TUNE_FLAG "")
++  if (ARCHITECTURE_arm64 AND TUNE_ARCH STREQUAL "generic")
++    check_cxx_compiler_flag("-mcpu=${TUNE_CPU}+crc" COMPILER_SUPPORTS_CPU_CRC_TYPE)
++    if(COMPILER_SUPPORTS_CPU_CRC_TYPE)
++      set(_FEX_SELECTED_TUNE_FLAG "-mcpu=${TUNE_CPU}+crc")
++    endif()
++  endif()
++
++  if (NOT _FEX_SELECTED_TUNE_FLAG)
++    check_cxx_compiler_flag("-mcpu=${TUNE_CPU}" COMPILER_SUPPORTS_CPU_TYPE)
++    if(COMPILER_SUPPORTS_CPU_TYPE)
++      set(_FEX_SELECTED_TUNE_FLAG "-mcpu=${TUNE_CPU}")
++    elseif(ARCHITECTURE_arm64 AND TUNE_CPU MATCHES "^apple-m[0-9]+$")
++      foreach(_FEX_APPLE_FALLBACK
++          "-mcpu=apple-m1+crc"
++          "-mcpu=apple-m1"
++          "-mcpu=apple-a14+crc"
++          "-mcpu=apple-a14"
++          "-march=armv8.4-a+crc+lse"
++          "-march=armv8.1-a+crc+lse")
++        string(MAKE_C_IDENTIFIER "COMPILER_SUPPORTS${_FEX_APPLE_FALLBACK}" _FEX_FALLBACK_VAR)
++        check_cxx_compiler_flag("${_FEX_APPLE_FALLBACK}" ${_FEX_FALLBACK_VAR})
++        if(${_FEX_FALLBACK_VAR})
++          set(_FEX_SELECTED_TUNE_FLAG "${_FEX_APPLE_FALLBACK}")
++          break()
++        endif()
++      endforeach()
++    endif()
++  endif()
++
++  if (_FEX_SELECTED_TUNE_FLAG)
++    list(APPEND FEX_TUNE_COMPILE_FLAGS "${_FEX_SELECTED_TUNE_FLAG}")
+   else()
+-    message(FATAL_ERROR "Trying to compile cpu type '${TUNE_CPU}' "
+-      "but the compiler doesn't support this")
++    message(WARNING "Trying to compile cpu type '${TUNE_CPU}' "
++      "but the compiler doesn't support this; falling back to default arch tuning")
++  endif()
++endif()
++
++if (ARCHITECTURE_arm64 AND TUNE_ARCH STREQUAL "generic" AND NOT FEX_TUNE_COMPILE_FLAGS)
++  # Need to always append crc when no -mcpu target was selected
++  check_cxx_compiler_flag("-march=armv8-a+crc" COMPILER_SUPPORTS_ARCH_TYPE)
++  if(COMPILER_SUPPORTS_ARCH_TYPE)
++    list(APPEND FEX_TUNE_COMPILE_FLAGS "-march=armv8-a+crc")
+   endif()
+ endif()
+ 
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index b515a4a..295abe9 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -272,6 +272,7 @@ if (MINGW)
+ endif()
+ 
+ AddDefaultOptionsToTarget(FEXCore_Base)
++target_compile_options(FEXCore_Base PRIVATE ${FEX_TUNE_COMPILE_FLAGS})
+ 
+ if (ENABLE_FEXCORE_PROFILER AND FEXCORE_PROFILER_BACKEND STREQUAL "TRACY")
+   target_link_libraries(FEXCore_Base PUBLIC TracyClient)
+diff --git a/Scripts/aarch64_fit_native.py b/Scripts/aarch64_fit_native.py
+index f5c149b..34a2c2b 100644
+--- a/Scripts/aarch64_fit_native.py
++++ b/Scripts/aarch64_fit_native.py
+@@ -3,8 +3,12 @@ import re
+ import sys
+ try:
+     from packaging.version import Version as version_check
+-except:
+-    from pkg_resources import parse_version as version_check
++except ImportError:
++    try:
++        from pkg_resources import parse_version as version_check
++    except ImportError:
++        def version_check(v):
++            return tuple(int(x) for x in re.findall(r'\d+', v))
+ 
+ # Order this list from oldest to newest
+ # try not to list something newer than our minimum compiler supported version
+@@ -90,6 +94,89 @@ BigCoreIDs = {
+             ],
+         # QEmu HVF 10.2+
+         tuple([0x61, 0]): "apple-a13", # Can't determine variant, choose lowest.
++        # Apple Silicon M1 family (Icestorm / Firestorm, M1/Pro/Max/Ultra)
++        tuple([0x61, 0x22]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++            ],
++        tuple([0x61, 0x23]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++            ],
++        tuple([0x61, 0x24]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++            ],
++        tuple([0x61, 0x25]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++            ],
++        tuple([0x61, 0x28]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++            ],
++        tuple([0x61, 0x29]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++            ],
++        # Apple Silicon M2 family (Blizzard / Avalanche, M2/Pro/Max/Ultra)
++        tuple([0x61, 0x32]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++            ],
++        tuple([0x61, 0x33]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++            ],
++        tuple([0x61, 0x34]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++            ],
++        tuple([0x61, 0x35]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++            ],
++        tuple([0x61, 0x38]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++            ],
++        tuple([0x61, 0x39]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++            ],
++        # Apple Silicon M3 family
++        tuple([0x61, 0x48]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++              ["apple-m3", "18.0"],
++            ],
++        tuple([0x61, 0x49]):
++            [ ["apple-a13", "0.0"],
++              ["apple-a14", "12.0"],
++              ["apple-m1", "14.0"],
++              ["apple-m2", "16.0"],
++              ["apple-m3", "18.0"],
++            ],
+         # Ampere Computing
+         tuple([0xc0, 0xac3]): "ampere1",
+         tuple([0xc0, 0xac4]): "ampere1a",
+@@ -122,22 +209,33 @@ if (len(sys.argv) < 3):
+ 
+ clang_version = sys.argv[2]
+ cpuinfo = []
+-with open(sys.argv[1]) as cpuinfo_file:
+-    current_implementer = 0
+-    current_part = 0
+-    for line in cpuinfo_file:
+-        line = line.strip()
+-        if "CPU implementer" in line:
+-            current_implementer = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
+-        if "CPU part" in line:
+-            current_part = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
+-            cpuinfo += {tuple([current_implementer, current_part])}
++try:
++    with open(sys.argv[1]) as cpuinfo_file:
++        current_implementer = 0
++        current_part = 0
++        for line in cpuinfo_file:
++            line = line.strip()
++            if "CPU implementer" in line:
++                current_implementer = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
++            if "CPU part" in line:
++                current_part = int(re.findall(r'0x[0-9A-F]+', line, re.I)[0], 16)
++                cpuinfo += {tuple([current_implementer, current_part])}
++except OSError:
++    print("cortex-a57")
++    sys.exit(0)
+ 
+ largest_big = "cortex-a57"
+ largest_little = "cortex-a53"
++matched_exact = False
++apple_fallback_list = [
++    ["apple-a13", "0.0"],
++    ["apple-a14", "12.0"],
++    ["apple-m1", "14.0"],
++]
+ 
+ for core in cpuinfo:
+     if BigCoreIDs.get(core):
++        matched_exact = True
+         IDList = BigCoreIDs.get(core)
+         if type(IDList) is list:
+             for ID in IDList:
+@@ -145,6 +243,10 @@ for core in cpuinfo:
+                     largest_big = ID[0]
+         else:
+             largest_big = BigCoreIDs.get(core)
++    elif not matched_exact and core[0] == 0x61:
++        for ID in apple_fallback_list:
++            if version_check(clang_version) >= version_check(ID[1]):
++                largest_big = ID[0]
+ 
+     if LittleCoreIDs.get(core):
+         largest_little = LittleCoreIDs.get(core)
+diff --git a/Source/Common/CMakeLists.txt b/Source/Common/CMakeLists.txt
+index d05e07d..fee272c 100644
+--- a/Source/Common/CMakeLists.txt
++++ b/Source/Common/CMakeLists.txt
+@@ -19,6 +19,7 @@ if (NOT MINGW)
+ endif()
+ 
+ add_library(${NAME} STATIC ${SRCS})
++target_compile_options(${NAME} PRIVATE ${FEX_TUNE_COMPILE_FLAGS})
+ target_link_libraries(${NAME} FEXCore_Base cpp-optparse tiny-json::tiny-json FEXHeaderUtils range-v3::range-v3)
+ target_include_directories(${NAME} PRIVATE ${CMAKE_BINARY_DIR}/generated)
+ 
+diff --git a/Source/Tools/LinuxEmulation/CMakeLists.txt b/Source/Tools/LinuxEmulation/CMakeLists.txt
+index 3f02104..1e237ca 100644
+--- a/Source/Tools/LinuxEmulation/CMakeLists.txt
++++ b/Source/Tools/LinuxEmulation/CMakeLists.txt
+@@ -66,6 +66,7 @@ add_library(LinuxEmulation STATIC
+   LinuxSyscalls/Syscalls/Stubs.cpp)
+ 
+ target_compile_options(LinuxEmulation PRIVATE
++  ${FEX_TUNE_COMPILE_FLAGS}
+   -Wall
+   -Werror=cast-qual
+   -Werror=ignored-qualifiers

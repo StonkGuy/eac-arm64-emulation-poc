@@ -1,0 +1,246 @@
+From 92b601c8faea13850e8b8456833980aa2afab76b Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:48:07 +0100
+Subject: [PATCH] FEXCore: call SyncCodeBufferUpdate before L3 lookup in
+ CompileBlock
+
+- Add public bool CPUBackend::SyncCodeBufferUpdate() combining CheckCodeBufferUpdate(), VirtualDontNeed(CallRetStackBase), and ChangeGuestToHostMapping.
+- Call SyncCodeBufferUpdate() in ContextImpl::CompileBlock right after acquiring CodeInvalidationMutex (shared) and before LookupCache->FindBlock so idle threads migrate off superseded CodeBuffers instead of hitting stale L3 entries and pinning old slabs.
+- Reuse SyncCodeBufferUpdate() in Arm64JITCore::AllocateCodeBufferInSharedCache while preserving ExitFunctionLink's buffer-identity guard.
+- Add SyncCodeBufferUpdate API tests verifying idle-thread CodeBuffer release and pre-L3 sync during CompileRIP.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/CPUBackend.cpp  |  12 ++
+ FEXCore/Source/Interface/Core/CPUBackend.h    |   4 +
+ FEXCore/Source/Interface/Core/Core.cpp        |   3 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |   6 +-
+ .../APITests/SyncCodeBufferUpdate.cpp         | 150 ++++++++++++++++++
+ 5 files changed, 170 insertions(+), 5 deletions(-)
+ create mode 100644 FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index fc3836f..cd00711 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -345,6 +345,18 @@ namespace CPU {
+     return nullptr;
+   }
+ 
++  bool CPUBackend::SyncCodeBufferUpdate() {
++    if (auto Prev = CheckCodeBufferUpdate()) {
++      if (ThreadState->CallRetStackBase) {
++        Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++      }
++      auto lk = ThreadState->LookupCache->AcquireWriteLock();
++      ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
++      return true;
++    }
++    return false;
++  }
++
+   bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
+     const auto CheckCodeBuffer = [](const CodeBuffer& Buffer, uintptr_t Address) {
+       const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 0b82d9d..c3a1198 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -138,6 +138,10 @@ namespace CPU {
+     [[nodiscard]]
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+ 
++    // Brings CurrentCodeBuffer, CallRetStack, and the thread's LookupCache up to date with SharedCodeBuffers.
++    // Returns true if the thread migrated to a newer CodeBuffer.
++    bool SyncCodeBufferUpdate();
++
+   protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+     // to be able to handle a 256-bit vector store to a slot.
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index c60dd16..9c5fbdc 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -890,6 +890,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+ 
++  // Sync to the latest shared CodeBuffer before L3 lookup so idle threads do not pin superseded buffers.
++  Thread->CPUBackend->SyncCodeBufferUpdate();
++
+   // Is the code in the cache?
+   // The backends only check L1 and L2, not L3
+   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index eb5c5c0..ddad0e8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -831,11 +831,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
+                                                                                                "doesn't match up!\n");
+   // Bring CodeBuffer up to date
+-  if (auto Prev = CheckCodeBufferUpdate()) {
+-    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+-    auto lk = ThreadState->LookupCache->AcquireWriteLock();
+-    ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+-  }
++  SyncCodeBufferUpdate();
+ 
+   // Attempt to allocate a buffer from the SharedCodeBuffers.
+   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
+diff --git a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+new file mode 100644
+index 0000000..79d3eef
+--- /dev/null
++++ b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: MIT
++#include <catch2/catch_test_macros.hpp>
++
++#include "Interface/Context/Context.h"
++#include "Interface/Core/CPUBackend.h"
++#include "Interface/Core/LookupCache.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/fextl/memory.h>
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <sys/mman.h>
++
++namespace {
++class TestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
++public:
++  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
++
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return {0, UINT64_MAX, true};
++  }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return std::nullopt;
++  }
++};
++
++struct SyncCodeBufferFixture {
++  SyncCodeBufferFixture() {
++    FEXCore::Config::Initialize();
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++
++    FEXCore::HostFeatures Features {};
++    Features.DCacheLineLog2 = 4;
++    Features.ProcessFeatures.Is64BitMode = 1;
++
++    CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    CTX->SetSignalDelegator(&SignalDelegator);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++
++    CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
++    Thread1 = CTX->CreateThread(nullptr);
++    Thread2 = CTX->CreateThread(nullptr);
++    REQUIRE(Thread1 != nullptr);
++    REQUIRE(Thread2 != nullptr);
++
++    auto* Frame = Thread2->CurrentFrame;
++    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
++    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
++    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
++    auto* CS = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
++    FEXCore::Core::CPUState::SetGDTBase(CS, 0);
++    FEXCore::Core::CPUState::SetGDTLimit(CS, 0xF'FFFFU);
++    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CS);
++    CS->L = 1;
++    CS->D = 0;
++  }
++
++  ~SyncCodeBufferFixture() {
++    if (Thread2) {
++      CTX->DestroyThread(Thread2);
++    }
++    if (Thread1) {
++      CTX->DestroyThread(Thread1);
++    }
++    CTX.reset();
++    FEXCore::Config::Shutdown();
++  }
++
++  FEXCore::SignalDelegator SignalDelegator {};
++  TestSyscallHandler SyscallHandler {};
++  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
++  fextl::unique_ptr<FEXCore::Context::Context> CTX;
++  FEXCore::Context::ContextImpl* CTXImpl {};
++  FEXCore::Core::InternalThreadState* Thread1 {};
++  FEXCore::Core::InternalThreadState* Thread2 {};
++};
++} // namespace
++
++TEST_CASE_METHOD(SyncCodeBufferFixture, "CPUBackend - SyncCodeBufferUpdate migrates idle thread and releases superseded CodeBuffer") {
++  std::weak_ptr<FEXCore::CPU::CodeBuffer> WeakBufferA = CTXImpl->GetLatest();
++  const auto* SharedA = Thread1->LookupCache->Shared;
++  REQUIRE(SharedA != nullptr);
++  REQUIRE(Thread2->LookupCache->Shared == SharedA);
++
++  const std::array<uint64_t, 1> Pages {0x10000ULL};
++  Thread2->LookupCache->AddBlockMapping(Thread2, 0x10000ULL, Pages, reinterpret_cast<void*>(0x12340000ULL));
++  REQUIRE(Thread2->LookupCache->FindBlock(Thread2, 0x10000ULL) == 0x12340000ULL);
++
++  // Thread1 rotates to a new shared CodeBuffer.
++  Thread1->CPUBackend->ClearCache();
++  REQUIRE(Thread1->LookupCache->Shared != SharedA);
++  REQUIRE(Thread2->LookupCache->Shared == SharedA);
++  REQUIRE_FALSE(WeakBufferA.expired());
++
++  // Syncing Thread2 migrates its Shared pointer, drops the last ref to Buffer A, and returns false on repeat.
++  CHECK(Thread2->CPUBackend->SyncCodeBufferUpdate());
++  CHECK(Thread2->LookupCache->Shared == Thread1->LookupCache->Shared);
++  CHECK(WeakBufferA.expired());
++  CHECK(Thread2->LookupCache->FindBlock(Thread2, 0x10000ULL) == 0);
++  CHECK_FALSE(Thread2->CPUBackend->SyncCodeBufferUpdate());
++}
++
++TEST_CASE_METHOD(SyncCodeBufferFixture, "CompileBlock - SyncCodeBufferUpdate prevents stale L3 hits across CodeBuffer rotation") {
++  void* GuestPage = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  REQUIRE(GuestPage != MAP_FAILED);
++  const auto GuestRIP = reinterpret_cast<uint64_t>(GuestPage);
++  *static_cast<uint8_t*>(GuestPage) = 0xC3; // ret
++
++  std::weak_ptr<FEXCore::CPU::CodeBuffer> WeakBufferA = CTXImpl->GetLatest();
++  auto* SharedA = Thread2->LookupCache->Shared;
++  {
++    // Populate only Buffer A's L3 (not Thread2's L1/L2) with a sentinel host pointer.
++    auto lk = SharedA->AcquireWriteLock();
++    const std::array<uint64_t, 1> Pages {GuestRIP & ~0xFFFULL};
++    SharedA->AddBlockMapping(GuestRIP, Pages, reinterpret_cast<void*>(0xCAFE0000ULL), lk);
++  }
++
++  // Rotate shared CodeBuffer on Thread1; Thread2 stays idle on Buffer A until CompileRIP.
++  Thread1->CPUBackend->ClearCache();
++  REQUIRE(Thread1->LookupCache->Shared != SharedA);
++  REQUIRE(Thread2->LookupCache->Shared == SharedA);
++  REQUIRE_FALSE(WeakBufferA.expired());
++
++  // CompileRIP must sync Thread2 to Buffer B before L3 lookup, releasing Buffer A and compiling into Buffer B.
++  CTX->CompileRIP(Thread2, GuestRIP);
++
++  auto BufferB = CTXImpl->GetLatest();
++  const uintptr_t CompiledHost = Thread2->LookupCache->FindBlock(Thread2, GuestRIP);
++  const auto BufferBBase = reinterpret_cast<uintptr_t>(BufferB->GetBufferBase());
++
++  CHECK(Thread2->LookupCache->Shared == BufferB->LookupCache.get());
++  CHECK(WeakBufferA.expired());
++  CHECK(CompiledHost != 0);
++  CHECK(CompiledHost != 0xCAFE0000ULL);
++  CHECK(CompiledHost >= BufferBBase);
++  CHECK(CompiledHost < BufferBBase + BufferB->UsableSize());
++
++  munmap(GuestPage, 4096);
++}

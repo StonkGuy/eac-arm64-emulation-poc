@@ -1,0 +1,102 @@
+From 75dc1d00789e8970429e0056538226d4f1d393dc Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:17:23 +0100
+Subject: [PATCH] LookupCache: store FastL3Table::SlotsPtr from placement-new
+ array for strict C++20 lifetime
+
+Computing FastL3Slot* via std::launder(reinterpret_cast<FastL3Slot*>(this + 1)) stepped past the 16-byte FastL3Table object without starting the lifetime of the trailing FastL3Slot array. Store FastL3Slot* SlotsPtr directly in FastL3Table (preserving 16-byte size/alignment) and placement-new FastL3Slot[NumSlots] {} from Raw in AllocateFastL3Table.
+---
+ FEXCore/Source/Interface/Core/LookupCache.h | 28 +++++++++++++--------
+ 1 file changed, 18 insertions(+), 10 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 48a17a5..93f642d 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -17,13 +17,15 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <mutex>
+ #include <new>
+ #include <span>
+ #include <stddef.h>
++#include <type_traits>
+ #include <utility>
+-#include <mutex>
+ 
+ namespace FEXCore {
+ namespace detail {
+@@ -93,28 +95,34 @@ struct GuestToHostMap {
+     uintptr_t HostCode;
+   };
+   static_assert(sizeof(FastL3Slot) == 16);
++  static_assert(std::is_trivially_destructible_v<FastL3Slot>);
+ 
+   struct alignas(16) FastL3Table {
+     size_t Mask;
+-    size_t Capacity;
++    FastL3Slot* SlotsPtr;
++
++    size_t Capacity() const {
++      return Mask + 1;
++    }
+ 
+     FastL3Slot* Slots() {
+-      return std::launder(reinterpret_cast<FastL3Slot*>(this + 1));
++      return SlotsPtr;
+     }
+ 
+     const FastL3Slot* Slots() const {
+-      return std::launder(reinterpret_cast<const FastL3Slot*>(this + 1));
++      return SlotsPtr;
+     }
+   };
+   static_assert(sizeof(FastL3Table) == 16);
+   static_assert(alignof(FastL3Table) == 16);
+   static_assert(alignof(FastL3Table) >= alignof(FastL3Slot));
++  static_assert(std::is_trivially_destructible_v<FastL3Table>);
+ 
+   FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
+ 
+   // Hot L3 flat open-addressed mirror of BlockList (empty sentinel: HostCode == 0).
+   // Single-pointer immutable-geometry invariant: FastL3ActiveTable is either nullptr or points to a
+-  // heap-allocated FastL3Table whose Mask, Capacity, and trailing Slots[] buffer are co-allocated and
++  // heap-allocated FastL3Table whose Mask, SlotsPtr, and trailing Slots[] buffer are co-allocated and
+   // immutable in geometry. Loaded with memory_order_acquire and published with memory_order_release so
+   // readers always observe matching Slots and Mask from the same allocation.
+   // Protected for writes by Lock (exclusive); lock-free readers validate FastL3Seq even & matching.
+@@ -328,8 +336,8 @@ private:
+   static FastL3TableOwner AllocateFastL3Table(size_t NumSlots) {
+     const size_t TotalBytes = sizeof(FastL3Table) + NumSlots * sizeof(FastL3Slot);
+     void* Raw = FEXCore::Allocator::aligned_alloc(alignof(FastL3Table), TotalBytes);
+-    std::memset(Raw, 0, TotalBytes);
+-    auto* Table = ::new (Raw) FastL3Table {NumSlots - 1, NumSlots};
++    auto* Slots = ::new (static_cast<std::byte*>(Raw) + sizeof(FastL3Table)) FastL3Slot[NumSlots] {};
++    auto* Table = ::new (Raw) FastL3Table {NumSlots - 1, Slots};
+     return FastL3TableOwner {Table};
+   }
+ 
+@@ -361,7 +369,7 @@ private:
+     FastL3Slot* NewSlots = NewTable->Slots();
+     if (FastL3Storage) {
+       const FastL3Slot* OldSlots = FastL3Storage->Slots();
+-      const size_t OldCap = FastL3Storage->Capacity;
++      const size_t OldCap = FastL3Storage->Capacity();
+       for (size_t i = 0; i < OldCap; ++i) {
+         const auto& Old = OldSlots[i];
+         if (Old.HostCode != 0) {
+@@ -387,8 +395,8 @@ private:
+       FastL3Erase(Address);
+       return;
+     }
+-    if (!FastL3Storage || (FastL3Count + 1) * 2 > FastL3Storage->Capacity) [[unlikely]] {
+-      FastL3Rehash(!FastL3Storage ? 256 : FastL3Storage->Capacity * 2);
++    if (!FastL3Storage || (FastL3Count + 1) * 2 > FastL3Storage->Capacity()) [[unlikely]] {
++      FastL3Rehash(!FastL3Storage ? 256 : FastL3Storage->Capacity() * 2);
+     }
+     const uint64_t Seq = FastL3WriteBegin();
+     const size_t Mask = FastL3Storage->Mask;

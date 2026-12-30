@@ -1,0 +1,24 @@
+From 08b4cac25c4d8c82c1a1c454313b8c8f2cd51d52 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:09:41 +0100
+Subject: [PATCH] FEXCore/Frontend: preserve partial-decode InstSize on
+ HitNonExecutableRange
+
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 34f8449..0d0649f 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1146,6 +1146,9 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+     // A decode error can be caused by substituting zero for an inaccessible
+     // instruction byte, so the instruction fetch fault takes priority.
+     if (HitNonExecutableRange) {
++      if (!DecodeInst->InstSize && InstructionSize && InstructionSize < MAX_INST_SIZE) {
++        DecodeInst->InstSize = InstructionSize;
++      }
+       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
+     }
+ 

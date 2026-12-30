@@ -1,7 +1,7 @@
 # Patches (generated)
 
 These files are a snapshot **generated from [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) tag
-`eac-2611.3`** by [`scripts/export-patches.sh`](../scripts/export-patches.sh): one file per commit on top of FEX-2611.1
+`eac-2611.8`** by [`scripts/export-patches.sh`](../scripts/export-patches.sh): one file per commit on top of FEX-2611.1
 (`4f9c1f1e`), in commit order and numbered as in [docs/patches.md](../docs/patches.md). They are here for reading and for applying to
 another FEX tree with `git am`; `scripts/build-fex.sh` builds the tag itself.
 

@@ -1,0 +1,131 @@
+From 92f3ee52529a379017a8025d5c754cba0af9f956 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:15:50 +0100
+Subject: [PATCH] Dispatcher: make LookupExistingBlockFast static to avoid PMF
+ mangling clash
+
+Clang does not encode __attribute__((preserve_all)) into the Itanium
+mangled name of MemberFunctionToPointerCast<T>::GetConvertedPointer(), so
+taking a PMF of non-static ContextImpl::LookupExistingBlockFast collided
+with ContextImpl::CompileSingleStep(CpuStateFrame*, uint64_t).
+
+Convert LookupExistingBlockFast to a static member function taking
+(ContextImpl* CTX, CpuStateFrame* Frame, uint64_t GuestRIP) and emit its
+function pointer directly in Dispatcher::EmitDispatcher while keeping the
+exact {x0=CTX, x1=STATE, x2=GuestRIP} preserve_all call setup. Update the
+APITests callers to match.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Context/Context.h              | 3 ++-
+ FEXCore/Source/Interface/Core/Core.cpp                  | 7 ++++---
+ FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp | 3 +--
+ FEXCore/unittests/APITests/LookupCache.cpp              | 8 ++++----
+ FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp     | 2 +-
+ 5 files changed, 12 insertions(+), 11 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 3472c65..d264188 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -432,7 +432,8 @@ public:
+   };
+   [[nodiscard]]
+   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
+-  FEXCORE_PRESERVE_ALL_ATTR uintptr_t LookupExistingBlockFast(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
++  static FEXCORE_PRESERVE_ALL_ATTR uintptr_t LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
++                                                                     uint64_t GuestRIP);
+   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
+   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 7325082..1718c1e 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -869,9 +869,10 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
+-FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
++FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
++                                                                         uint64_t GuestRIP) {
+   if constexpr (BLOCK_DEBUGGING) {
+-    if (BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
++    if (CTX->BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
+       return 0;
+     }
+   }
+@@ -879,7 +880,7 @@ FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(FEXCore
+   auto Thread = Frame->Thread;
+ 
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets looked up or compiled.
+-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
++  auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Thread);
+ 
+   // Sync to the latest shared CodeBuffer before L3 lookup so idle threads do not pin superseded buffers.
+   Thread->CPUBackend->SyncCodeBufferUpdate();
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index e9fd8f6..ff4038e 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -770,8 +770,7 @@ void Dispatcher::EmitDispatcher() {
+ #if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
+   if (UseFastL3Lookup) {
+     (void)Bind(&l_LookupExistingBlockFast);
+-    FEXCore::Utils::MemberFunctionToPointerCast PMFLookupExistingBlockFast(&FEXCore::Context::ContextImpl::LookupExistingBlockFast);
+-    dc64(PMFLookupExistingBlockFast.GetConvertedPointer());
++    dc64(reinterpret_cast<uint64_t>(&FEXCore::Context::ContextImpl::LookupExistingBlockFast));
+   }
+ #endif
+ 
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index 5626c3f..6e5a8ac 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -233,7 +233,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast
+   const std::array<uint64_t, 1> Pages {0x90000ULL};
+ 
+   // Uncached block misses cleanly and leaves DeferredSignalRefCount balanced.
+-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
++  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == 0);
+   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+ 
+   // Populate only Shared L3 (bypassing thread-local L1/L2).
+@@ -244,7 +244,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast
+   REQUIRE_FALSE(HasL1Entry(GuestAddr));
+ 
+   // First L3 lookup populates L1/L2 and CachedCodePages.
+-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
++  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr);
+   CHECK(HasL1Entry(GuestAddr, HostAddr));
+   CHECK(HasL2Entry(GuestAddr, HostAddr));
+   CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+@@ -255,13 +255,13 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast
+   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+   REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr));
+ 
+-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
++  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == HostAddr);
+   CHECK(HasL1Entry(GuestAddr, HostAddr));
+ 
+   // Invalidate L1/L2 and Shared L3; LookupExistingBlockFast must miss again.
+   CHECK(Cache()->InvalidateCacheRange(0x90000ULL, 0x1000ULL));
+   CHECK(Cache()->Shared->InvalidateRange(0x90000ULL, 0x1000ULL));
+-  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
++  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread->CurrentFrame, GuestAddr) == 0);
+ }
+ 
+ TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit threshold overflow") {
+diff --git a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+index 74a0732..03eb9d6 100644
+--- a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
++++ b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+@@ -166,7 +166,7 @@ TEST_CASE_METHOD(SyncCodeBufferFixture, "LookupExistingBlockFast - syncs rotated
+ 
+   // LookupExistingBlockFast must sync Thread2 to Buffer B before L3 lookup,
+   // releasing Buffer A and returning 0 instead of Buffer A's stale entry.
+-  CHECK(CTXImpl->LookupExistingBlockFast(Thread2->CurrentFrame, GuestRIP) == 0);
++  CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread2->CurrentFrame, GuestRIP) == 0);
+   CHECK(Thread2->LookupCache->Shared == Thread1->LookupCache->Shared);
+   CHECK(WeakBufferA.expired());
+   CHECK(Thread2->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);

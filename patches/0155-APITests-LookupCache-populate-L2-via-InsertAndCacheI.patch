@@ -1,0 +1,30 @@
+From 8841dc22a0caad77ee1a925d5300d2114ee75ab9 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:00:41 +0100
+Subject: [PATCH] APITests/LookupCache: populate L2 via InsertAndCacheInL1L2
+ before ClearL2Cache subtest
+
+---
+ FEXCore/unittests/APITests/LookupCache.cpp | 9 +--------
+ 1 file changed, 1 insertion(+), 8 deletions(-)
+
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index 2916bd8..bf87f2f 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -557,14 +557,7 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - TouchedCodePageBloom inv
+   }
+ 
+   // (e) Warm FastL3Table hit after L2 eviction exercises ClearL2Cache + CacheL2MappingSlow.
+-  {
+-    auto wlk = Cache()->AcquireWriteLock(Thread);
+-    Cache()->AddBlockExecutableRange(std::array {GuestAddr}, Pages2[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+-    Cache()->AddBlockMapping(GuestAddr, Pages2, reinterpret_cast<void*>(HostAddr2), wlk);
+-  }
+-  REQUIRE(Cache()->FindBlock(Thread, GuestAddr) == HostAddr2);
+-  REQUIRE(HasL1Entry(GuestAddr, HostAddr2));
+-  REQUIRE(HasL2Entry(GuestAddr, HostAddr2));
++  InsertAndCacheInL1L2(GuestAddr, Pages2, HostAddr2);
+   Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
+   REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr2));
+   {

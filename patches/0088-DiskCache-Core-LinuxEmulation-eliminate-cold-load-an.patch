@@ -1,0 +1,1329 @@
+From 371b84ca842dec982c284be9c2274d2bc1248b3c Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:04:52 +0100
+Subject: [PATCH] DiskCache, Core, LinuxEmulation: eliminate cold-load and
+ CompileBlock hit-path overhead
+
+- Defer FrontendDecoder::SetupDecodeInstructionsAtEntry past file-backed DiskCache::Lookup hits (running it only in the anonymous AnonCaching branch and before CompileCode on miss), preserving DelayedDisownBuffer/ValidateDisownedOrFree invariants across all hit and miss paths.
+- Fuse LookupExecutableFileSection and QueryGuestExecutableRange into SyscallHandler::QueryExecutableRangeAndFileSection (overridden in LinuxSyscallHandler under one GuardSignalDeferringSection(VMATracking.Mutex, Thread) and one FindVMAEntry) and thread RangeInfo through DiskCache::Lookup and DiskCache::Store.
+- Coalesce contiguous 4 KiB UnregisteredPages runs in Core.cpp before calling SyscallHandler::MarkGuestExecutableRange.
+- Reduce IndexedDB::PopulateIndex and DiskCache::Lookup allocations via IndexEntry InlineExtents[2]+OverflowExtents, CacheIndex.reserve, read-only _idx.foz mmap via FileMapper, per-thread reusable LookupCache::DiskCacheHitScratch (also fixing StoreInMemory BlobOffset), and LookupCache GuestToHostMap::ClearCache hygiene (BlockLinks_mbr.release() and CodePages.clear()).
+- Preserve DiskCache::FormatVersion and .foz/_idx.foz binary layout; add APITests in LookupCache.cpp and DiskCache.cpp.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/Core.cpp        |  85 ++-
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 165 +++---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  58 ++-
+ FEXCore/Source/Interface/Core/LookupCache.cpp |   2 +
+ FEXCore/Source/Interface/Core/LookupCache.h   |   1 +
+ FEXCore/include/FEXCore/HLE/SyscallHandler.h  |   8 +
+ FEXCore/unittests/APITests/DiskCache.cpp      | 487 ++++++++++++++++++
+ FEXCore/unittests/APITests/LookupCache.cpp    |  38 ++
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.h   |   2 +
+ .../LinuxSyscalls/SyscallsSMCTracking.cpp     |  23 +
+ 10 files changed, 768 insertions(+), 101 deletions(-)
+ create mode 100644 FEXCore/unittests/APITests/DiskCache.cpp
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9c5fbdc..2e384e0 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -869,6 +869,36 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
++static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* SyscallHandler, FEXCore::Core::InternalThreadState* Thread,
++                                           fextl::vector<uint64_t>& UnregisteredPages) {
++  if (UnregisteredPages.empty()) {
++    return;
++  }
++  if (UnregisteredPages.size() == 1) {
++    SyscallHandler->MarkGuestExecutableRange(Thread, UnregisteredPages[0], FEXCore::Utils::FEX_PAGE_SIZE);
++    return;
++  }
++
++  std::sort(UnregisteredPages.begin(), UnregisteredPages.end());
++  uint64_t RunStart = UnregisteredPages[0];
++  uint64_t RunLen = FEXCore::Utils::FEX_PAGE_SIZE;
++  for (size_t i = 1; i < UnregisteredPages.size(); ++i) {
++    const uint64_t Page = UnregisteredPages[i];
++    const uint64_t Offset = Page - RunStart;
++    if (Offset < RunLen) {
++      continue;
++    }
++    if (Offset == RunLen) {
++      RunLen += FEXCore::Utils::FEX_PAGE_SIZE;
++    } else {
++      SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
++      RunStart = Page;
++      RunLen = FEXCore::Utils::FEX_PAGE_SIZE;
++    }
++  }
++  SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
++}
++
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+@@ -899,46 +929,47 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return HostCode;
+   }
+ 
+-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
++  auto [RangeInfo, Region] = (DiskCache.IsReadingDiskCache() || CodeMapWriter) ?
++                               SyscallHandler->QueryExecutableRangeAndFileSection(Thread, GuestRIP) :
++                               HLE::ExecutableRangeAndSection {};
+ 
+-  std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+-  std::optional<DiskCache::CodeHitData> Hit;
++  bool DecoderSetup = false;
++  bool DiskCacheHit = false;
+   std::optional<uint64_t> DiskCacheGuestCodeKey;
++  auto& Hit = Thread->LookupCache->DiskCacheHitScratch;
+   {
+     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
+-    Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+-    if (Hit && !DiskCache.IsValidating()) {
+-      auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
++    DiskCacheHit = DiskCache.Lookup(Thread, RangeInfo, Region, GuestRIP, MaxInst, DiskCacheGuestCodeKey, Hit, DecoderSetup);
++    if (DiskCacheHit && !DiskCache.IsValidating()) {
++      auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit.HostCode);
+       if (LoadedCode.BlockBegin) {
+         // Phase 1: Collect unregistered pages under read lock, then protect outside lock before publishing.
+         fextl::vector<uint64_t> UnregisteredPages;
+         {
+           auto rlk = Thread->LookupCache->AcquireReadLock();
+-          for (auto& CodePage : Hit->GuestPages) {
++          for (auto& CodePage : Hit.GuestPages) {
+             if (!Thread->LookupCache->HasBlockExecutableRange(CodePage, rlk)) {
+               UnregisteredPages.push_back(CodePage);
+             }
+           }
+         }
+-        for (auto CodePage : UnregisteredPages) {
+-          // Protect before publishing, see the comment at the JIT path below.
+-          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-        }
++        // Protect before publishing, see the comment at the JIT path below.
++        MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
+ 
+-        LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
++        LOGMAN_THROW_A_FMT(Hit.EntryPointRIPs.size() == Hit.EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
+ 
+         // Phase 3: Single write lock around both executable-range publication and block-mapping insertion.
+         uintptr_t CachedHostCode = 0;
+         {
+           auto wlk = Thread->LookupCache->AcquireWriteLock(Thread);
+-          for (auto& CodePage : Hit->GuestPages) {
+-            Thread->LookupCache->AddBlockExecutableRange(Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
++          for (auto& CodePage : Hit.GuestPages) {
++            Thread->LookupCache->AddBlockExecutableRange(Hit.EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, wlk);
+           }
+ 
+-          for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
+-            void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
+-            Thread->LookupCache->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, wlk);
+-            if (Hit->EntryPointRIPs[i] == GuestRIP) {
++          for (size_t i = 0; i < Hit.EntryPointRIPs.size(); i++) {
++            void* HostAddr = LoadedCode.BlockBegin + Hit.EntryPointHostOffsets[i];
++            Thread->LookupCache->AddBlockMapping(Hit.EntryPointRIPs[i], Hit.GuestPages, HostAddr, wlk);
++            if (Hit.EntryPointRIPs[i] == GuestRIP) {
+               CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+             }
+           }
+@@ -947,7 +978,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+         LOGMAN_THROW_A_FMT(CachedHostCode != 0, "Couldn't find GuestRIP in Disk Cache entrypoints!");
+ 
+         FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheHitCount, 1);
+-        Thread->FrontendDecoder->DelayedDisownBuffer();
++        if (DecoderSetup) {
++          Thread->FrontendDecoder->DelayedDisownBuffer();
++        }
+ 
+         Thread->FrontendDecoder->ValidateDisownedOrFree();
+         Thread->OpDispatcher->ValidateDisownedOrFree();
+@@ -960,6 +993,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+ 
++  if (!DecoderSetup) {
++    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
++  }
++
+   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+@@ -969,8 +1006,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return reinterpret_cast<uintptr_t>(CodePtr);
+   }
+ 
+-  if (DiskCacheGuestCodeKey && Hit && DiskCache.IsValidating()) {
+-    DiskCache.Validate(*DiskCacheGuestCodeKey, *Hit, CompiledCode, Region);
++  if (DiskCacheGuestCodeKey && DiskCacheHit && DiskCache.IsValidating()) {
++    DiskCache.Validate(*DiskCacheGuestCodeKey, Hit, CompiledCode, Region);
+   }
+ 
+   // if this ever fires, we need to serialize the offset into disk cache
+@@ -1039,9 +1076,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+         }
+       }
+     }
+-    for (auto CodePage : UnregisteredPages) {
+-      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-    }
++    MarkUnregisteredPagesExecutable(SyscallHandler, Thread, UnregisteredPages);
+   }
+ 
+   // Phase 2: Disk Cache / CodeMap outside LookupCache lock
+@@ -1055,7 +1090,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+       fextl::vector<uint8_t> GuestCodeCopy(Length);
+       if (FEXCore::Utils::FaultSafeRead::Copy(GuestCodeCopy.data(), reinterpret_cast<const void*>(StartAddr), Length)) {
+         std::span<const uint8_t> GuestCode = GuestCodeCopy;
+-        DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
++        DiskCache.Store(Thread, RangeInfo, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
+       }
+     }
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 33a9578..9645e1e 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -205,9 +205,30 @@ namespace DiskCache {
+   }
+ 
+   void IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
++    const uint8_t* IndexDataStart = nullptr;
++    size_t IndexDataSize = 0;
+     fextl::vector<uint8_t> Data;
+-    if (!IndexFOZ.ReadAll(Data)) {
+-      return;
++
++    if (ReadOnly && FileMapper) {
++      const ssize_t IndexFileSize = IndexFOZ.Size();
++      if (IndexFileSize <= FOZ_REF_MAGIC_SIZE) {
++        return;
++      }
++      File::File::FileHandleType IndexFileHandle = IndexFOZ.GetHandle();
++      if (IndexFileHandle != (File::File::FileHandleType)-1) {
++        if (const uint8_t* IndexMapping = reinterpret_cast<const uint8_t*>(FileMapper(IndexFileHandle, IndexFileSize))) {
++          IndexDataStart = IndexMapping + FOZ_REF_MAGIC_SIZE;
++          IndexDataSize = static_cast<size_t>(IndexFileSize) - FOZ_REF_MAGIC_SIZE;
++        }
++      }
++    }
++
++    if (!IndexDataStart) {
++      if (!IndexFOZ.ReadAll(Data)) {
++        return;
++      }
++      IndexDataStart = Data.data();
++      IndexDataSize = Data.size();
+     }
+ 
+     ssize_t CacheFOZSize = CacheFOZ.Size();
+@@ -215,8 +236,12 @@ namespace DiskCache {
+       return;
+     }
+ 
+-    const uint8_t* IndexDataStart = Data.data();
+-    const size_t IndexDataSize = Data.size();
++    constexpr size_t MinIndexRecordSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header) +
++                                          sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
++    if (const size_t EstimatedEntries = IndexDataSize / MinIndexRecordSize; EstimatedEntries > 0) {
++      CacheIndex.reserve(CacheIndex.size() + EstimatedEntries);
++    }
++
+     size_t ReadOffset = 0;
+     while (ReadOffset + sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header) <= IndexDataSize) {
+       const auto* FOZKey = reinterpret_cast<const MesaFOZ::foz_payload_key*>(IndexDataStart + ReadOffset);
+@@ -226,9 +251,10 @@ namespace DiskCache {
+ 
+       uint64_t IndexBlobSize = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
+ 
+-      if (FOZHeader->payload_size < IndexBlobSize || ReadOffset + FOZHeader->payload_size > IndexDataSize) {
++      if (FOZHeader->payload_size < IndexBlobSize || FOZHeader->payload_size > IndexDataSize - ReadOffset) {
+         break;
+       }
++      const size_t NextRecordOffset = ReadOffset + FOZHeader->payload_size;
+       const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(IndexDataStart + ReadOffset);
+       ReadOffset += sizeof(MesaFOZ::mesa_index_db_file_entry);
+       const auto* IndexBlobExtra = reinterpret_cast<const IndexExtraBlobHeader*>(IndexDataStart + ReadOffset);
+@@ -237,25 +263,26 @@ namespace DiskCache {
+       // skip corrupt (carefully) so we don't have to figure that out in the hot path later
+       if (IndexBlobCommon->cache_db_file_offset > (uint64_t)CacheFOZSize ||
+           IndexBlobCommon->size > (uint64_t)CacheFOZSize - IndexBlobCommon->cache_db_file_offset) {
++        ReadOffset = NextRecordOffset;
+         continue;
+       }
+-      if (IndexBlobExtra->GuestSize + sizeof(BlobFixedHeader) > IndexBlobCommon->size) {
++      if (static_cast<uint64_t>(IndexBlobExtra->GuestSize) + sizeof(BlobFixedHeader) > IndexBlobCommon->size) {
++        ReadOffset = NextRecordOffset;
+         continue;
+       }
+-      IndexBlobSize += IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t);
++      IndexBlobSize += static_cast<uint64_t>(IndexBlobExtra->GuestExtentsCount) * sizeof(uint32_t);
+       if (FOZHeader->payload_size != IndexBlobSize) {
+         break;
+       }
+       const auto* GuestExtents = reinterpret_cast<const uint32_t*>(IndexDataStart + ReadOffset);
+-      ReadOffset += IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t);
++      ReadOffset += static_cast<size_t>(IndexBlobExtra->GuestExtentsCount) * sizeof(uint32_t);
+       if (FOZKey->bytes[39] != 0xFF) {
+-        IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize,
+-                             IndexBlobExtra->GuestHash};
+-        NewEntry.GuestExtents.resize(IndexBlobExtra->GuestExtentsCount);
+-        memcpy(NewEntry.GuestExtents.data(), GuestExtents, IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t));
++        if ((IndexBlobExtra->GuestExtentsCount & 1) != 0) {
++          continue;
++        }
+         bool ExtentsValid = true;
+-        for (uint32_t i = 0; i < NewEntry.GuestExtents.size(); i += 2) {
+-          if ((uint64_t)NewEntry.GuestExtents[i] + NewEntry.GuestExtents[i + 1] > IndexBlobExtra->GuestSize) {
++        for (uint32_t i = 0; i < IndexBlobExtra->GuestExtentsCount; i += 2) {
++          if ((uint64_t)GuestExtents[i] + GuestExtents[i + 1] > IndexBlobExtra->GuestSize) {
+             ExtentsValid = false;
+             break;
+           }
+@@ -263,6 +290,9 @@ namespace DiskCache {
+         if (!ExtentsValid) {
+           continue;
+         }
++        IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize,
++                             IndexBlobExtra->GuestHash};
++        NewEntry.SetGuestExtents({GuestExtents, IndexBlobExtra->GuestExtentsCount});
+         auto It = CacheIndex.find(IndexBlobCommon->hash);
+         if (It == CacheIndex.end()) {
+           CacheIndex.emplace(IndexBlobCommon->hash, IndexCacheHead {std::move(NewEntry), IndexBlobExtra->GuestFootprint, nullptr});
+@@ -569,10 +599,15 @@ namespace DiskCache {
+     }
+   };
+ 
+-  std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
+-                                               uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
++  bool DiskCache::Lookup(Core::InternalThreadState* Thread, const HLE::ExecutableRangeInfo& RangeInfo,
++                         const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t MaxInst,
++                         std::optional<uint64_t>& GuestCodeKey, CodeHitData& HitData, bool& DecoderSetup) {
++    HitData.Reset();
+     if (!IsReadingDiskCache()) {
+-      return std::nullopt;
++      return false;
++    }
++    if (RangeInfo.Size == 0 || RangeInfo.Base > GuestRIP) {
++      return false;
+     }
+     if (Region && Region->FileStartVA) {
+       struct __attribute__((packed)) {
+@@ -582,8 +617,10 @@ namespace DiskCache {
+       GuestCodeKey = XXH3_64bits(&FileBackedKey, sizeof(FileBackedKey));
+     } else {
+       if (!AnonCaching) {
+-        return std::nullopt;
++        return false;
+       }
++      Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
++      DecoderSetup = true;
+       Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP), AnonPrefixGuestBytes);
+       const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+ 
+@@ -591,7 +628,7 @@ namespace DiskCache {
+       XXH3_64bits_reset(&HashState);
+       for (auto& SubBlock : BlockInfo->Blocks) {
+         if (SubBlock.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
+-          return std::nullopt;
++          return false;
+         }
+         uint64_t HashStart = SubBlock.Entry;
+         // skip over masked in-block data and data/etc gaps between blocks
+@@ -600,27 +637,23 @@ namespace DiskCache {
+         };
+         for (auto& DataMask : SubBlock.DataMasks) {
+           if (!HashGuestMemory(Update, HashStart, DataMask.FieldAddress - HashStart)) {
+-            return std::nullopt;
++            return false;
+           }
+           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
+         }
+         if (HashStart != SubBlock.Entry + SubBlock.Size &&
+             !HashGuestMemory(Update, HashStart, SubBlock.Size - (HashStart - SubBlock.Entry))) {
+-          return std::nullopt;
++          return false;
+         }
+       }
+       GuestCodeKey = XXH3_64bits_digest(&HashState);
+       // if (TotalSize < AnonPrefixGuestBytes) {
+       //   GuestCodeKey = 0;
+-      //   return std::nullopt;
++      //   return false;
+       // }
+       // LogMan::Msg::IFmt("anon lookup! length {:d} {}", GuestCodeKey, TotalSize);
+     }
+ 
+-    auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+-    if (RangeInfo.Size == 0 || RangeInfo.Base > GuestRIP) {
+-      return std::nullopt;
+-    }
+     uint64_t Available = RangeInfo.Base + RangeInfo.Size - GuestRIP;
+ 
+     uint64_t LookupKey =
+@@ -643,7 +676,7 @@ namespace DiskCache {
+       auto It = Index.find(LookupKey);
+       if (It == Index.end()) {
+         // definite miss
+-        return std::nullopt;
++        return false;
+       }
+ 
+       MainEntry = It->second.MainEntry;
+@@ -717,14 +750,15 @@ namespace DiskCache {
+         continue;
+       }
+ 
+-      // if (Entry.GuestExtents.size()) {
++      // if (Entry.GetGuestExtents().size()) {
+       //   LogMan::Msg::IFmt("lookup! length {:d}", Entry.GuestSize);
+-      //   for(uint32_t i = 0; i < Entry.GuestExtents.size(); i+=2 ) {
+-      //     LogMan::Msg::IFmt("extent {} {}", Entry.GuestExtents[i], Entry.GuestExtents[i]+Entry.GuestExtents[i+1]);
++      //   for(uint32_t i = 0; i < Entry.GetGuestExtents().size(); i+=2 ) {
++      //     LogMan::Msg::IFmt("extent {} {}", Entry.GetGuestExtents()[i], Entry.GetGuestExtents()[i]+Entry.GetGuestExtents()[i+1]);
+       //   }
+       // }
+       {
+         IndexEntry& Entry = *EntryUnderReview;
++        const auto GuestExtents = Entry.GetGuestExtents();
+         // only renew the hash if the candidate footprint is different than previous
+         if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+           XXH3_state_t HashState;
+@@ -732,9 +766,9 @@ namespace DiskCache {
+           auto Update = [&](const uint8_t* Bytes, uint64_t Size) {
+             XXH3_128bits_update(&HashState, Bytes, Size);
+           };
+-          for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+-            if (!HashGuestMemory(Update, GuestRIP + Entry.GuestExtents[i], Entry.GuestExtents[i + 1])) {
+-              return std::nullopt;
++          for (size_t i = 0; i + 1 < GuestExtents.size(); i += 2) {
++            if (!HashGuestMemory(Update, GuestRIP + GuestExtents[i], GuestExtents[i + 1])) {
++              return false;
+             }
+           }
+           LiveGuestHash = XXH3_128bits_digest(&HashState);
+@@ -752,9 +786,9 @@ namespace DiskCache {
+             const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
+             uint64_t DiffCount = 0;
+             uint64_t DiffOffset = 0;
+-            for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+-              uint32_t Begin = Entry.GuestExtents[i];
+-              uint32_t End = Begin + Entry.GuestExtents[i + 1];
++            for (size_t i = 0; i + 1 < GuestExtents.size(); i += 2) {
++              uint32_t Begin = GuestExtents[i];
++              uint32_t End = Begin + GuestExtents[i + 1];
+               bool PreviousByteDiff = false;
+               for (uint32_t Offset = Begin; Offset < End; Offset++) {
+                 if (LiveGuest[Offset] != CachedGuest[Offset]) {
+@@ -789,44 +823,44 @@ namespace DiskCache {
+     }
+ 
+     if (!FoundMatchingHash || !EntryUnderReview) {
+-      return std::nullopt;
++      return false;
+     }
+ 
+     IndexEntry& Entry = *EntryUnderReview;
+-
+-    fextl::vector<uint64_t> GuestPages;
+-    for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+-      uint64_t FirstPage = (Entry.GuestExtents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
+-      uint64_t LastPage = (Entry.GuestExtents[i] + GuestRIP + Entry.GuestExtents[i + 1] - 1) & Utils::FEX_PAGE_MASK;
++    const auto GuestExtents = Entry.GetGuestExtents();
++    for (size_t i = 0; i + 1 < GuestExtents.size(); i += 2) {
++      if (GuestExtents[i + 1] == 0) {
++        continue;
++      }
++      uint64_t FirstPage = (GuestExtents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
++      uint64_t LastPage = (GuestExtents[i] + GuestRIP + GuestExtents[i + 1] - 1) & Utils::FEX_PAGE_MASK;
+       for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
+-        if (GuestPages.size() == 0 || Page != GuestPages.back()) {
+-          GuestPages.push_back(Page);
++        if (HitData.GuestPagesStorage.empty() || Page != HitData.GuestPagesStorage.back()) {
++          HitData.GuestPagesStorage.push_back(Page);
+         }
+       }
+     }
+ 
+     // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
+-    CodeHitData HitData;
+     uint32_t EntrySizeWithoutGuestCode = Entry.Size - Entry.GuestSize;
+-    HitData.Blob.resize(GuestPages.size() * sizeof(uint64_t) + EntrySizeWithoutGuestCode);
+-    memcpy(HitData.Blob.data(), GuestPages.data(), GuestPages.size() * sizeof(uint64_t));
+-    uint32_t BlobOffset = GuestPages.size() * sizeof(uint64_t);
++    HitData.Blob.resize(EntrySizeWithoutGuestCode);
++    uint32_t BlobOffset = 0;
+     bool FoundInLRU = false;
+     if (BlobRef && BlobRef->size() >= EntrySizeWithoutGuestCode) {
+       FoundInLRU = true;
+-      memcpy(HitData.Blob.data() + BlobOffset, BlobRef->data(), EntrySizeWithoutGuestCode);
++      memcpy(HitData.Blob.data(), BlobRef->data(), EntrySizeWithoutGuestCode);
+       if (LRUIter) {
+         std::lock_guard Guard(MemoryLRULock);
+         // avoided disk by nabbing from lru, bump to front
+         // LogMan::Msg::IFmt("lru hit! {}", MemoryLRUCurrentSize);
+         MemoryLRU.splice(MemoryLRU.begin(), MemoryLRU, *LRUIter);
+       }
+-    } else if (!Entry.DB->ReadCacheBlob(Entry.Offset, {HitData.Blob.data() + BlobOffset, EntrySizeWithoutGuestCode})) {
+-      return std::nullopt;
++    } else if (!Entry.DB->ReadCacheBlob(Entry.Offset, {HitData.Blob.data(), EntrySizeWithoutGuestCode})) {
++      return false;
+     }
+ 
+     if (EntrySizeWithoutGuestCode < sizeof(BlobFixedHeader)) {
+-      return std::nullopt;
++      return false;
+     }
+     BlobFixedHeader Header;
+     memcpy(&Header, HitData.Blob.data() + BlobOffset, sizeof(Header));
+@@ -835,11 +869,11 @@ namespace DiskCache {
+     uint32_t SizeNeeded = sizeof(Header) + Header.HostSize + Header.EntryPointCount * (sizeof(uint64_t) + sizeof(uint32_t));
+     SizeNeeded += Header.SmallRelocCount * sizeof(BlobSmallRelocation) + Header.ThunkRelocCount * sizeof(BlobThunkRelocation);
+     if (EntrySizeWithoutGuestCode != SizeNeeded) {
+-      return std::nullopt;
++      return false;
+     }
+ 
+     if (Entry.GuestSize != Header.GuestSize || !XXH128_isEqual(Header.GuestHash, Entry.GuestHash)) {
+-      return std::nullopt;
++      return false;
+     }
+ 
+     bool StoreInMemory = !FoundInLRU;
+@@ -849,7 +883,7 @@ namespace DiskCache {
+ 
+     if (StoreInMemory) {
+       auto NewBlobRef = fextl::make_shared<fextl::vector<uint8_t>>(EntrySizeWithoutGuestCode);
+-      memcpy(NewBlobRef->data(), HitData.Blob.data() + BlobOffset, EntrySizeWithoutGuestCode);
++      memcpy(NewBlobRef->data(), HitData.Blob.data(), EntrySizeWithoutGuestCode);
+       std::lock_guard Guard(IndexLock);
+       auto CurrentIndexEntry = LookupLocked(LookupKey, Header.GuestHash, LastFootprintHashed);
+       if (CurrentIndexEntry && !CurrentIndexEntry->MemoryBlob) {
+@@ -861,7 +895,7 @@ namespace DiskCache {
+       }
+     }
+ 
+-    if (StoreInMemory && MemoryLRUCurrentSize > MemoryLRUMaxSize + MemoryLRUEvictThreshold) {
++    if (StoreInMemory && Writer && MemoryLRUCurrentSize > MemoryLRUMaxSize + MemoryLRUEvictThreshold) {
+       Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this));
+     }
+ 
+@@ -878,21 +912,21 @@ namespace DiskCache {
+                                                         Header.ThunkRelocCount};
+     BlobOffset += Header.ThunkRelocCount * sizeof(BlobThunkRelocation);
+ 
+-    HitData.GuestPages = {reinterpret_cast<uint64_t*>(HitData.Blob.data()), GuestPages.size()};
++    HitData.GuestPages = HitData.GuestPagesStorage;
+ 
+     for (auto& EntryPointRip : HitData.EntryPointRIPs) {
+       EntryPointRip += GuestRIP;
+     }
+ 
+     if (!CTX->CodeCache.ApplyPackedCodeRelocations(GuestRIP, std::as_writable_bytes(HitData.HostCode), SmallRelocs, ThunkRelocs)) {
+-      return std::nullopt;
++      return false;
+     }
+ 
+-    return HitData;
++    return true;
+   }
+ 
+   void DiskCache::Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
+-                           std::optional<ExecutableFileSectionInfo> Region) {
++                           const std::optional<ExecutableFileSectionInfo>& Region) {
+     if (!Validation) {
+       return;
+     }
+@@ -1008,9 +1042,11 @@ namespace DiskCache {
+     }
+   };
+ 
+-  bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
+-                        uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+-                        std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
++  bool DiskCache::Store(Core::InternalThreadState* Thread, const HLE::ExecutableRangeInfo& RangeInfo,
++                        const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
++                        std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
++                        std::span<const FEXCore::CPU::Relocation> Relocations,
++                        const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
+     if (!IsWritingDiskCache()) {
+       return false;
+     }
+@@ -1213,13 +1249,12 @@ namespace DiskCache {
+     }
+     memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
+ 
+-    auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+     uint64_t LookupKey =
+       MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+ 
+     // blob done, publish to index as in-memory for now, flush to disk below
+     struct IndexEntry NewEntry {nullptr, 0, (uint32_t)TotalSize, Header.GuestSize, Header.GuestHash, BlobRef};
+-    NewEntry.GuestExtents = ExactGuestCodeExtents;
++    NewEntry.SetGuestExtents(ExactGuestCodeExtents);
+     {
+       std::lock_guard Guard(IndexLock);
+       auto It = Index.find(LookupKey);
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index d094dea..35bff17 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -7,6 +7,7 @@
+ #include <FEXCore/Core/CodeCache.h>
+ #include <FEXCore/Core/Context.h>
+ #include <FEXCore/Config/Config.h>
++#include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/File.h>
+ #include <FEXCore/Utils/WorkQueueThread.h>
+ #include <FEXCore/fextl/memory.h>
+@@ -15,6 +16,8 @@
+ #include <FEXCore/fextl/robin_map.h>
+ #include <FEXCore/fextl/map.h>
+ #include <FEXCore/fextl/vector.h>
++#include <array>
++#include <cstring>
+ #include <stdint.h>
+ #include <mutex>
+ #include <optional>
+@@ -58,14 +61,35 @@ namespace DiskCache {
+   };
+ 
+   struct IndexEntry {
+-    IndexedDB* DB;
+-    uint64_t Offset;
+-    uint32_t Size;
+-    uint32_t GuestSize;
+-    XXH128_hash_t GuestHash;
++    IndexedDB* DB {};
++    uint64_t Offset {};
++    uint32_t Size {};
++    uint32_t GuestSize {};
++    XXH128_hash_t GuestHash {};
+     fextl::shared_ptr<fextl::vector<uint8_t>> MemoryBlob;
+-    fextl::vector<uint32_t> GuestExtents;
++    std::array<uint32_t, 2> InlineExtents {};
++    fextl::vector<uint32_t> OverflowExtents;
++    uint32_t ExtentsCount {};
+     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUEntry;
++
++    std::span<const uint32_t> GetGuestExtents() const {
++      if (ExtentsCount <= InlineExtents.size()) {
++        return {InlineExtents.data(), ExtentsCount};
++      }
++      return OverflowExtents;
++    }
++
++    void SetGuestExtents(std::span<const uint32_t> Extents) {
++      ExtentsCount = static_cast<uint32_t>(Extents.size());
++      if (ExtentsCount <= InlineExtents.size()) {
++        if (ExtentsCount) {
++          memcpy(InlineExtents.data(), Extents.data(), ExtentsCount * sizeof(uint32_t));
++        }
++        OverflowExtents.clear();
++      } else {
++        OverflowExtents.assign(Extents.begin(), Extents.end());
++      }
++    }
+   };
+ 
+   struct IndexCacheHead {
+@@ -115,17 +139,27 @@ namespace DiskCache {
+ 
+   struct CodeHitData {
+     fextl::vector<uint8_t> Blob;
++    fextl::vector<uint64_t> GuestPagesStorage;
+     std::span<uint8_t> HostCode;
+     std::span<const uint64_t> GuestPages;
+     std::span<uint64_t> EntryPointRIPs;
+     std::span<const uint32_t> EntryPointHostOffsets;
+ 
+-    // the spans above point to memory owned by the Blob vec, so it's important this can't be copied
++    // the spans above point to memory owned by the Blob/GuestPagesStorage vecs, so it's important this can't be copied
+     CodeHitData() = default;
+     CodeHitData(CodeHitData&&) = default;
+     CodeHitData& operator=(CodeHitData&&) = default;
+     CodeHitData(const CodeHitData&) = delete;
+     CodeHitData& operator=(const CodeHitData&) = delete;
++
++    void Reset() {
++      Blob.clear();
++      GuestPagesStorage.clear();
++      HostCode = {};
++      GuestPages = {};
++      EntryPointRIPs = {};
++      EntryPointHostOffsets = {};
++    }
+   };
+ 
+   using Index = fextl::robin_map<uint64_t, IndexCacheHead>;
+@@ -191,11 +225,13 @@ namespace DiskCache {
+   public:
+     void Init(FEXCore::Context::ContextImpl* CTX);
+ 
+-    std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
+-                                      std::optional<uint64_t>& GuestCodeKey);
++    bool Lookup(Core::InternalThreadState* Thread, const HLE::ExecutableRangeInfo& RangeInfo,
++                const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t MaxInst,
++                std::optional<uint64_t>& GuestCodeKey, CodeHitData& HitData, bool& DecoderSetup);
+     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
+-                  std::optional<ExecutableFileSectionInfo> Region);
+-    bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
++                  const std::optional<ExecutableFileSectionInfo>& Region);
++    bool Store(Core::InternalThreadState* Thread, const HLE::ExecutableRangeInfo& RangeInfo,
++               const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
+                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+                std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index fef890d..a831a74 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -103,10 +103,12 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
+ }
+ 
+ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
++  BlockLinks_mbr.release();
+   // Allocate a new pointer from the BlockLinks pma again.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+   // All code is gone, clear the block list
+   BlockList.clear();
++  CodePages.clear();
+ }
+ 
+ } // namespace FEXCore
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index e54ed23..7bc5b3b 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -326,6 +326,7 @@ public:
+   }
+ 
+   GuestToHostMap* Shared = nullptr;
++  DiskCache::CodeHitData DiskCacheHitScratch {};
+ 
+   // Returns true if the page already holds translated code. SMC tracking write-protects a page before its first block
+   // is published with AddBlockExecutableRange, so a page that holds code is protected (or verified) already.
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index bf0cf6d..eeb3ef6 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -23,6 +23,11 @@ struct ExecutableRangeInfo {
+   bool Writable;
+ };
+ 
++struct ExecutableRangeAndSection {
++  ExecutableRangeInfo Range {};
++  std::optional<ExecutableFileSectionInfo> FileSection;
++};
++
+ class SyscallHandler;
+ class SourcecodeResolver;
+ 
+@@ -48,6 +53,9 @@ public:
+   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
+   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
++  virtual ExecutableRangeAndSection QueryExecutableRangeAndFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
++    return {QueryGuestExecutableRange(Thread, Address), LookupExecutableFileSection(Thread, Address)};
++  }
+ 
+   virtual void PreCompile() {}
+ 
+diff --git a/FEXCore/unittests/APITests/DiskCache.cpp b/FEXCore/unittests/APITests/DiskCache.cpp
+new file mode 100644
+index 0000000..1b07285
+--- /dev/null
++++ b/FEXCore/unittests/APITests/DiskCache.cpp
+@@ -0,0 +1,487 @@
++// SPDX-License-Identifier: MIT
++#include <catch2/catch_test_macros.hpp>
++
++#include "Interface/Context/Context.h"
++#include "Interface/Core/DiskCache.h"
++#include "Interface/Core/Frontend.h"
++#include "Interface/Core/LookupCache.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/CodeCache.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/DiskCache.h>
++#include <FEXCore/Core/DiskCacheFileMapper.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/FileUtils.h>
++#include <FEXCore/Utils/Threads.h>
++#include <FEXCore/Utils/TypeDefines.h>
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/memory.h>
++#include <FEXCore/fextl/string.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <sys/mman.h>
++#include <thread>
++#include <unistd.h>
++#include <utility>
++#include <vector>
++
++namespace {
++class TestThread final : public FEXCore::Threads::Thread {
++public:
++  TestThread(FEXCore::Threads::ThreadFunc Func, void* Arg)
++    : Worker([this, Func, Arg]() { Ret = Func(Arg); }) {}
++
++  bool joinable() override {
++    return Worker.joinable();
++  }
++
++  bool join(void** ret) override {
++    Worker.join();
++    if (ret) {
++      *ret = Ret;
++    }
++    return true;
++  }
++
++  bool detach() override {
++    Worker.detach();
++    return true;
++  }
++
++  bool IsSelf() override {
++    return std::this_thread::get_id() == Worker.get_id();
++  }
++
++private:
++  std::thread Worker;
++  void* Ret {};
++};
++
++fextl::unique_ptr<FEXCore::Threads::Thread> CreateTestThread(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags, const char*) {
++  return fextl::make_unique<TestThread>(Func, Arg);
++}
++
++void CleanupAfterForkTest() {}
++
++struct MappedRegion {
++  void* Addr;
++  uint64_t Size;
++};
++
++std::mutex g_MapperMutex;
++std::vector<MappedRegion> g_MappedRegions;
++size_t g_FileMapperCalls = 0;
++
++void* TestFileMapper(FEXCore::File::File::FileHandleType Handle, uint64_t MapSize) {
++  int DupFD = dup(Handle);
++  if (DupFD == -1) {
++    return nullptr;
++  }
++  void* Result = ::mmap(nullptr, MapSize, PROT_READ, MAP_SHARED | MAP_NORESERVE, DupFD, 0);
++  close(DupFD);
++  if (Result == MAP_FAILED) {
++    return nullptr;
++  }
++  std::lock_guard Lock(g_MapperMutex);
++  ++g_FileMapperCalls;
++  g_MappedRegions.push_back({Result, MapSize});
++  return Result;
++}
++
++void UnmapTrackedFileRegions() {
++  std::lock_guard Lock(g_MapperMutex);
++  for (const auto& Region : g_MappedRegions) {
++    ::munmap(Region.Addr, Region.Size);
++  }
++  g_MappedRegions.clear();
++  g_FileMapperCalls = 0;
++}
++
++class TrackingSyscallHandler : public FEXCore::HLE::SyscallHandler {
++public:
++  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
++
++  void SetFileSection(uint64_t Base, uint64_t Size, const FEXCore::ExecutableFileInfo& Info) {
++    FileSectionBase = Base;
++    FileSectionEnd = Base + Size;
++    FileInfo = &Info;
++  }
++
++  void ResetCounters() {
++    QueryRangeCalls = 0;
++    LookupSectionCalls = 0;
++    FusedQueryCalls = 0;
++    MarkedRanges.clear();
++  }
++
++  void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Start, uint64_t Length) override {
++    MarkedRanges.emplace_back(Start, Length);
++  }
++
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
++    ++QueryRangeCalls;
++    return QueryRangeImpl(Address);
++  }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
++    ++LookupSectionCalls;
++    return LookupSectionImpl(Address);
++  }
++
++  size_t QueryRangeCalls = 0;
++  size_t LookupSectionCalls = 0;
++  size_t FusedQueryCalls = 0;
++  std::vector<std::pair<uint64_t, uint64_t>> MarkedRanges;
++
++protected:
++  FEXCore::HLE::ExecutableRangeInfo QueryRangeImpl(uint64_t Address) const {
++    if (FileInfo && Address >= FileSectionBase && Address < FileSectionEnd) {
++      return {FileSectionBase, FileSectionEnd - FileSectionBase, false};
++    }
++    return {Address & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE, true};
++  }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupSectionImpl(uint64_t Address) const {
++    if (FileInfo && Address >= FileSectionBase && Address < FileSectionEnd) {
++      return FEXCore::ExecutableFileSectionInfo {*FileInfo, FileSectionBase, FileSectionBase, FileSectionEnd};
++    }
++    return std::nullopt;
++  }
++
++private:
++  uint64_t FileSectionBase = 0;
++  uint64_t FileSectionEnd = 0;
++  const FEXCore::ExecutableFileInfo* FileInfo = nullptr;
++};
++
++class FusedTrackingSyscallHandler final : public TrackingSyscallHandler {
++public:
++  FEXCore::HLE::ExecutableRangeAndSection
++  QueryExecutableRangeAndFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
++    ++FusedQueryCalls;
++    return {QueryRangeImpl(Address), LookupSectionImpl(Address)};
++  }
++};
++
++void SetupThreadCS(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::CPUState::gdt_segment* GDT) {
++  auto* Frame = Thread->CurrentFrame;
++  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
++  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
++  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
++  auto* CS = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
++  FEXCore::Core::CPUState::SetGDTBase(CS, 0);
++  FEXCore::Core::CPUState::SetGDTLimit(CS, 0xF'FFFFU);
++  Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CS);
++  CS->L = 1;
++  CS->D = 0;
++}
++
++void WriteRel32Jump(uint8_t* Src, uint64_t SrcAddr, uint64_t TargetAddr) {
++  const int32_t Rel = static_cast<int32_t>(TargetAddr - (SrcAddr + 5));
++  Src[0] = 0xE9;
++  memcpy(Src + 1, &Rel, sizeof(Rel));
++}
++
++void ConfigureCommonDiskCacheOptions(const std::string& BaseDir, const std::string& RODBName, uint32_t MemoryLRUSize) {
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPRUNESTALEENTRIES, "0");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, BaseDir);
++  if (!RODBName.empty()) {
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHERODBNAMES, RODBName);
++  }
++  if (MemoryLRUSize != 0) {
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, std::to_string(MemoryLRUSize));
++  }
++}
++
++void ConfigureThreadHandlers() {
++  FEXCore::Threads::Pointers Ptrs {
++    .CreateThread = CreateTestThread,
++    .CleanupAfterFork = CleanupAfterForkTest,
++  };
++  FEXCore::Threads::Thread::SetInternalPointers(Ptrs);
++}
++} // namespace
++
++TEST_CASE("DiskCache - FormatVersion unchanged") {
++  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (3U << 8) | 43U));
++}
++
++TEST_CASE("SyscallHandler - Default QueryExecutableRangeAndFileSection delegates cleanly") {
++  TrackingSyscallHandler Handler;
++  FEXCore::ExecutableFileInfo Info;
++  Info.FileId = 0x11223344ULL;
++  Info.Filename = "/tmp/fake_exec";
++  Info.MappedSize = 0x2000;
++  Handler.SetFileSection(0x400000ULL, 0x2000ULL, Info);
++
++  const auto FileRes = Handler.QueryExecutableRangeAndFileSection(nullptr, 0x400100ULL);
++  CHECK(FileRes.Range.Base == 0x400000ULL);
++  CHECK(FileRes.Range.Size == 0x2000ULL);
++  CHECK_FALSE(FileRes.Range.Writable);
++  REQUIRE(FileRes.FileSection.has_value());
++  CHECK(FileRes.FileSection->FileStartVA == 0x400000ULL);
++  CHECK(FileRes.FileSection->FileInfo.FileId == 0x11223344ULL);
++
++  const auto AnonRes = Handler.QueryExecutableRangeAndFileSection(nullptr, 0x800123ULL);
++  CHECK(AnonRes.Range.Base == 0x800000ULL);
++  CHECK(AnonRes.Range.Size == FEXCore::Utils::FEX_PAGE_SIZE);
++  CHECK(AnonRes.Range.Writable);
++  CHECK_FALSE(AnonRes.FileSection.has_value());
++
++  CHECK(Handler.QueryRangeCalls == 2);
++  CHECK(Handler.LookupSectionCalls == 2);
++}
++
++TEST_CASE("DiskCache - Cold load, hit-path elimination, coalesced page protection, and extents") {
++  ConfigureThreadHandlers();
++
++  const std::filesystem::path TempRoot =
++    std::filesystem::temp_directory_path() / fextl::fmt::format("fex_diskcache_apitest_{}", static_cast<uint64_t>(::getpid())).c_str();
++  std::error_code EC;
++  std::filesystem::remove_all(TempRoot, EC);
++  std::filesystem::create_directories(TempRoot);
++  const std::string BaseDir = TempRoot.string() + "/";
++
++  constexpr size_t FilePagesCount = 4;
++  uint8_t* FileGuestMem = static_cast<uint8_t*>(
++    ::mmap(nullptr, FilePagesCount * FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  REQUIRE(FileGuestMem != MAP_FAILED);
++  std::memset(FileGuestMem, 0xCC, FilePagesCount * FEXCore::Utils::FEX_PAGE_SIZE);
++
++  uint8_t* AnonGuestMem = static_cast<uint8_t*>(
++    ::mmap(nullptr, 2 * FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  REQUIRE(AnonGuestMem != MAP_FAILED);
++  std::memset(AnonGuestMem, 0xCC, 2 * FEXCore::Utils::FEX_PAGE_SIZE);
++
++  const uint64_t FileBase = reinterpret_cast<uint64_t>(FileGuestMem);
++  // Multi-page, multi-extent file-backed block across pages 0, 1, 2 (OverflowExtents: 6 uint32_ts).
++  const uint64_t MultiPageRIP = FileBase;
++  WriteRel32Jump(FileGuestMem + 0x0000, FileBase + 0x0000, FileBase + 0x1000);
++  WriteRel32Jump(FileGuestMem + 0x1000, FileBase + 0x1000, FileBase + 0x2000);
++  FileGuestMem[0x2000] = 0xC3; // ret
++
++  // Single-extent file-backed block on page 3 (InlineExtents: 2 uint32_ts).
++  const uint64_t InlineExtentRIP = FileBase + 0x3000;
++  FileGuestMem[0x3000] = 0x90; // nop
++  FileGuestMem[0x3001] = 0x90; // nop
++  FileGuestMem[0x3002] = 0xC3; // ret
++
++  // Anonymous blocks (hit in phase 2 and miss in phase 2).
++  const uint64_t AnonHitRIP = reinterpret_cast<uint64_t>(AnonGuestMem);
++  constexpr std::array<uint8_t, 7> AnonHitCode {0x90, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3}; // nop; mov eax, 42; ret
++  std::memcpy(AnonGuestMem, AnonHitCode.data(), AnonHitCode.size());
++
++  const uint64_t AnonMissRIP = reinterpret_cast<uint64_t>(AnonGuestMem + FEXCore::Utils::FEX_PAGE_SIZE);
++  constexpr std::array<uint8_t, 6> AnonMissCode {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3}; // mov eax, 7; ret
++  std::memcpy(AnonGuestMem + FEXCore::Utils::FEX_PAGE_SIZE, AnonMissCode.data(), AnonMissCode.size());
++
++  FEXCore::ExecutableFileInfo FileInfo;
++  FileInfo.FileId = 0xCAFEBABE12345678ULL;
++  FileInfo.Filename = "/tmp/diskcache_apitest_mod";
++  FileInfo.MappedSize = FilePagesCount * FEXCore::Utils::FEX_PAGE_SIZE;
++
++  FEXCore::HostFeatures Features {};
++  Features.DCacheLineLog2 = 4;
++  Features.ProcessFeatures.Is64BitMode = 1;
++
++  // Phase 1: Cold compile + store into RWCacheDB.
++  {
++    FEXCore::Config::Initialize();
++    ConfigureCommonDiskCacheOptions(BaseDir, "", 0);
++    FEXCore::DiskCache::SetFileMapper(TestFileMapper);
++
++    FEXCore::SignalDelegator SignalDelegator {};
++    FusedTrackingSyscallHandler SyscallHandler;
++    SyscallHandler.SetFileSection(FileBase, FilePagesCount * FEXCore::Utils::FEX_PAGE_SIZE, FileInfo);
++
++    auto CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    CTX->SetSignalDelegator(&SignalDelegator);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++
++    auto* Thread = CTX->CreateThread(nullptr);
++    REQUIRE(Thread != nullptr);
++    FEXCore::Core::CPUState::gdt_segment GDT[32] {};
++    SetupThreadCS(Thread, GDT);
++
++    // Miss + store on 3-page file-backed block: 1 fused VMA query, 0 extra SyscallHandler section lookups, 1 coalesced 3-page mark.
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, MultiPageRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    // CheckRangeExecutable queries once for the whole VMA; DiskCache::Lookup/Store issue 0 extra queries.
++    CHECK(SyscallHandler.QueryRangeCalls == 1);
++    REQUIRE(SyscallHandler.MarkedRanges.size() == 1);
++    CHECK(SyscallHandler.MarkedRanges[0] == std::pair<uint64_t, uint64_t> {FileBase, 3 * FEXCore::Utils::FEX_PAGE_SIZE});
++    CHECK(Thread->LookupCache->FindBlock(Thread, MultiPageRIP) != 0);
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++
++    // Miss + store on single-extent file-backed block.
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, InlineExtentRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    CHECK(SyscallHandler.QueryRangeCalls == 0); // Decoder already cached the VMA range!
++    REQUIRE(SyscallHandler.MarkedRanges.size() == 1);
++    CHECK(SyscallHandler.MarkedRanges[0] == std::pair<uint64_t, uint64_t> {InlineExtentRIP, FEXCore::Utils::FEX_PAGE_SIZE});
++    CHECK(Thread->LookupCache->FindBlock(Thread, InlineExtentRIP) != 0);
++
++    // Miss + store on anonymous block.
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, AnonHitRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    CHECK(SyscallHandler.QueryRangeCalls == 1);
++    CHECK(Thread->LookupCache->FindBlock(Thread, AnonHitRIP) != 0);
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++
++    CTX->DestroyThread(Thread);
++    CTX.reset(); // Flushes and joins DiskCache writer thread.
++    FEXCore::DiskCache::SetFileMapper(nullptr);
++    FEXCore::Config::Shutdown();
++    UnmapTrackedFileRegions();
++  }
++
++  // Convert the generated RWCacheDB into a read-only DB ("TestRODB") and remove RWCacheDB so all hits come from TestRODB.
++  std::filesystem::path BucketDir;
++  for (const auto& Entry : std::filesystem::directory_iterator(TempRoot)) {
++    if (Entry.is_directory()) {
++      BucketDir = Entry.path();
++      break;
++    }
++  }
++  REQUIRE_FALSE(BucketDir.empty());
++
++  std::filesystem::path RWDataFile;
++  std::filesystem::path RWIdxFile;
++  for (const auto& Entry : std::filesystem::directory_iterator(BucketDir)) {
++    const auto Name = Entry.path().filename().string();
++    if (Name.starts_with("RWCacheDB_") && Name.ends_with("_idx.foz")) {
++      RWIdxFile = Entry.path();
++    } else if (Name.starts_with("RWCacheDB_") && Name.ends_with(".foz")) {
++      RWDataFile = Entry.path();
++    }
++  }
++  REQUIRE_FALSE(RWDataFile.empty());
++  REQUIRE_FALSE(RWIdxFile.empty());
++
++  std::filesystem::rename(RWDataFile, BucketDir / "TestRODB.foz");
++  std::filesystem::rename(RWIdxFile, BucketDir / "TestRODB_idx.foz");
++
++  // Phase 2: Cold load from read-only DB (mmap _idx.foz + InlineExtents/OverflowExtents) and verify hit-path elimination.
++  {
++    FEXCore::Config::Initialize();
++    ConfigureCommonDiskCacheOptions(BaseDir, "TestRODB", 1024 * 1024);
++    FEXCore::DiskCache::SetFileMapper(TestFileMapper);
++
++    FEXCore::SignalDelegator SignalDelegator {};
++    FusedTrackingSyscallHandler SyscallHandler;
++    SyscallHandler.SetFileSection(FileBase, FilePagesCount * FEXCore::Utils::FEX_PAGE_SIZE, FileInfo);
++
++    auto CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    CTX->SetSignalDelegator(&SignalDelegator);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++
++    // RWCacheDB (.foz) + TestRODB (.foz + _idx.foz) => at least 3 FileMapper calls.
++    {
++      std::lock_guard Lock(g_MapperMutex);
++      CHECK(g_FileMapperCalls >= 3);
++    }
++
++    auto* Thread = CTX->CreateThread(nullptr);
++    REQUIRE(Thread != nullptr);
++    FEXCore::Core::CPUState::gdt_segment GDT[32] {};
++    SetupThreadCS(Thread, GDT);
++
++    // Cold file-backed DiskCache hit across 3 contiguous pages (OverflowExtents):
++    // 1 fused VMA query, 0 QueryGuestExecutableRange, 0 LookupExecutableFileSection, 1 coalesced 3-page mark.
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, MultiPageRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.QueryRangeCalls == 0);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    REQUIRE(SyscallHandler.MarkedRanges.size() == 1);
++    CHECK(SyscallHandler.MarkedRanges[0] == std::pair<uint64_t, uint64_t> {FileBase, 3 * FEXCore::Utils::FEX_PAGE_SIZE});
++    const uintptr_t HitHostMulti = Thread->LookupCache->FindBlock(Thread, MultiPageRIP);
++    CHECK(HitHostMulti != 0);
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++
++    // Cold file-backed DiskCache hit on single-extent block (InlineExtents).
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, InlineExtentRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.QueryRangeCalls == 0);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    REQUIRE(SyscallHandler.MarkedRanges.size() == 1);
++    CHECK(SyscallHandler.MarkedRanges[0] == std::pair<uint64_t, uint64_t> {InlineExtentRIP, FEXCore::Utils::FEX_PAGE_SIZE});
++    CHECK(Thread->LookupCache->FindBlock(Thread, InlineExtentRIP) != 0);
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++
++    // Clear LookupCache and hit again from MemoryBlob LRU (verifying StoreInMemory offset fix and ClearCache CodePages reset).
++    {
++      auto wlk = Thread->LookupCache->AcquireWriteLock(Thread);
++      Thread->LookupCache->ClearCache(wlk);
++    }
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, MultiPageRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.QueryRangeCalls == 0);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    REQUIRE(SyscallHandler.MarkedRanges.size() == 1);
++    CHECK(SyscallHandler.MarkedRanges[0] == std::pair<uint64_t, uint64_t> {FileBase, 3 * FEXCore::Utils::FEX_PAGE_SIZE});
++    CHECK(Thread->LookupCache->FindBlock(Thread, MultiPageRIP) != 0);
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++
++    // Anonymous DiskCache hit (exercises SetupDecodeInstructionsAtEntry + DelayedDisownBuffer in anon branch).
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, AnonHitRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    CHECK(Thread->LookupCache->FindBlock(Thread, AnonHitRIP) != 0);
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++
++    // Anonymous DiskCache miss (DecoderSetup=true in Lookup, resumed in CompileCode without re-setup).
++    SyscallHandler.ResetCounters();
++    CTX->CompileRIP(Thread, AnonMissRIP);
++    CHECK(SyscallHandler.FusedQueryCalls == 1);
++    CHECK(SyscallHandler.LookupSectionCalls == 0);
++    CHECK(Thread->LookupCache->FindBlock(Thread, AnonMissRIP) != 0);
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++
++    CTX->DestroyThread(Thread);
++    CTX.reset();
++    FEXCore::DiskCache::SetFileMapper(nullptr);
++    FEXCore::Config::Shutdown();
++    UnmapTrackedFileRegions();
++  }
++
++  ::munmap(FileGuestMem, FilePagesCount * FEXCore::Utils::FEX_PAGE_SIZE);
++  ::munmap(AnonGuestMem, 2 * FEXCore::Utils::FEX_PAGE_SIZE);
++  std::filesystem::remove_all(TempRoot, EC);
++}
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index d598c52..bd019f6 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -10,6 +10,7 @@
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/vector.h>
+ 
+@@ -225,3 +226,40 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
+   }
+   CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+ }
++
++TEST_CASE_METHOD(LookupCacheTestFixture, "GuestToHostMap - ClearCache resets BlockLinks, BlockList, and CodePages") {
++  auto* Shared = Cache()->Shared;
++  REQUIRE(Shared != nullptr);
++
++  const std::array<uint64_t, 2> Pages {0x10000ULL, 0x11000ULL};
++  const std::array<uint64_t, 1> EntryPoints {0x10020ULL};
++  {
++    auto wlk = Cache()->AcquireWriteLock(Thread);
++    CHECK(Shared->AddBlockExecutableRange(EntryPoints, Pages[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk));
++    CHECK(Shared->AddBlockExecutableRange(EntryPoints, Pages[1], FEXCore::Utils::FEX_PAGE_SIZE, wlk));
++    Shared->AddBlockMapping(0x10020ULL, Pages, reinterpret_cast<void*>(0x12340000ULL), wlk);
++    Shared->AddBlockLink(0x10020ULL, nullptr, +[](FEXCore::Context::ExitFunctionLinkData*) {}, wlk);
++  }
++
++  REQUIRE(Shared->CodePages.size() == 2);
++  REQUIRE(Shared->BlockList.size() == 1);
++  REQUIRE(Shared->BlockLinks->size() == 1);
++
++  {
++    auto wlk = Cache()->AcquireWriteLock(Thread);
++    Cache()->ClearCache(wlk);
++  }
++
++  CHECK(Shared->CodePages.empty());
++  CHECK(Shared->BlockList.empty());
++  CHECK(Shared->BlockLinks->empty());
++
++  // Re-populating after ClearCache must continue to work cleanly.
++  {
++    auto wlk = Cache()->AcquireWriteLock(Thread);
++    CHECK(Shared->AddBlockExecutableRange(EntryPoints, Pages[0], FEXCore::Utils::FEX_PAGE_SIZE, wlk));
++    Shared->AddBlockMapping(0x10020ULL, Pages, reinterpret_cast<void*>(0x56780000ULL), wlk);
++    Shared->AddBlockLink(0x10020ULL, nullptr, +[](FEXCore::Context::ExitFunctionLinkData*) {}, wlk);
++  }
++  CHECK(Cache()->FindBlock(Thread, 0x10020ULL) == 0x56780000ULL);
++}
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index f4e26b4..ca157f5 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -319,6 +319,8 @@ public:
+   int OpenCodeMapFile() override;
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override;
++  FEXCore::HLE::ExecutableRangeAndSection QueryExecutableRangeAndFileSection(FEXCore::Core::InternalThreadState* Thread,
++                                                                               uint64_t Address) final override;
+ 
+   ///// FORK tracking /////
+   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index d4947a4..b9a9a69 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -318,6 +318,29 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
+   return {Entry->first, Entry->second.Length, Entry->second.Prot.Writable};
+ }
+ 
++FEXCore::HLE::ExecutableRangeAndSection
++SyscallHandler::QueryExecutableRangeAndFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
++  auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
++
++  auto EntryIt = VMATracking.FindVMAEntry(Address);
++  if (EntryIt == VMATracking.VMAs.end()) {
++    return {{0, 0, false}, std::nullopt};
++  }
++
++  const auto& [MappingBaseAddr, Entry] = *EntryIt;
++  FEXCore::HLE::ExecutableRangeInfo Range {0, 0, false};
++  if (Entry.Prot.Executable ||
++      (Entry.Prot.Readable && (FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC))) {
++    Range = {MappingBaseAddr, Entry.Length, Entry.Prot.Writable};
++  }
++
++  if (Entry.Resource && Entry.Resource->MappedFile) {
++    return {Range, BuildSectionInfo(*Entry.Resource, MappingBaseAddr, Entry.Length)};
++  }
++
++  return {Range, std::nullopt};
++}
++
+ struct ReadELFHeadersResult {
+   fextl::vector<Elf64_Phdr> ProgramHeaders;
+   fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations;

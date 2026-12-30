@@ -1,0 +1,35 @@
+From 5ac76263106d325d560b6634e62dc2b07c4b3bad Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:03:18 +0100
+Subject: [PATCH] SignalDelegator: always reset forced blocked signals to
+ SIG_DFL
+
+---
+ .../LinuxSyscalls/SignalDelegator.cpp              | 14 ++++++--------
+ 1 file changed, 6 insertions(+), 8 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 309ea38..b733cd8 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -1279,14 +1279,12 @@ void SignalDelegator::PrepareForcedGuestSignal(FEX::HLE::ThreadStateObject* Thre
+     return;
+   }
+ 
+-  if (MaybeIgnored) {
+-    GuestSigAction Action {};
+-    RegisterGuestSignalHandler(Signal, nullptr, &Action);
+-    if (Action.sigaction_handler.handler == SIG_IGN) {
+-      // force_sig_info_to_task(): a forced signal that is ignored gets the default disposition.
+-      Action.sigaction_handler.handler = SIG_DFL;
+-      RegisterGuestSignalHandler(Signal, &Action, nullptr);
+-    }
++  GuestSigAction Action {};
++  RegisterGuestSignalHandler(Signal, nullptr, &Action);
++  if (Blocked || Action.sigaction_handler.handler == SIG_IGN) {
++    // force_sig_info_to_task(): a forced signal that is blocked or ignored gets the default disposition and is unblocked.
++    Action.sigaction_handler.handler = SIG_DFL;
++    RegisterGuestSignalHandler(Signal, &Action, nullptr);
+   }
+   if (Blocked) {
+     GuestSigProcMask(Thread, SIG_UNBLOCK, &SignalMask, nullptr);

@@ -1,0 +1,160 @@
+From 6012e32c46e86055466035aa8c1866e0da28445c Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:07:25 +0100
+Subject: [PATCH] JIT/Arm64: hash L1 indirect branch index and fix hardware RSB
+ pairing
+
+- Index LookupCache L1 via L1Index(Addr) = (Addr ^ (Addr >> 13)) & L1PointerMask
+  in C++ and matching ARM64 eor+and in BranchOps.cpp and both L1 sites in
+  Dispatcher.cpp (preserving HostCode in TMP4 on L2 hit).
+- Fix hardware RSB pairing in BranchOps.cpp ExitFunction:
+  - Emit b/br instead of bl/blr when CallReturnBlock is invalid.
+  - Execute ret(TMP2) only when CallRetSP matches; jump with br(TMP2) on
+    CallRetSP-miss L1 hit or DispatcherLoopTop fallback.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 15 ++++++-----
+ .../Source/Interface/Core/JIT/BranchOps.cpp   | 25 +++++++++++--------
+ FEXCore/Source/Interface/Core/LookupCache.h   | 10 +++++---
+ 3 files changed, 31 insertions(+), 19 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 5637b8c..990a33a 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -220,12 +220,14 @@ void Dispatcher::EmitDispatcher() {
+ 
+       // If we've made it here then we have a real compiled block
+       {
+-        // update L1 cache
+-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++        // update L1 cache (TMP4 holds HostCode, so hash into TMP1 before loading L1Pointer)
++        ldr(TMP2, STATE_PTR(CpuStateFrame, State.L1Mask));
++        eor(ARMEmitter::Size::i64Bit, TMP1, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSR, 13);
+ 
+-        // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++        // Calculate (tmp1 + (((ripreg ^ (ripreg >> 13)) & L1_ENTRIES_MASK) << 4)) for the address
+         // L1Mask is pre-shifted.
+-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++        ldr(TMP1, STATE_PTR(CpuStateFrame, State.L1Pointer));
+         add(TMP1, TMP1, TMP2);
+ 
+         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
+@@ -572,9 +574,10 @@ void Dispatcher::EmitDispatcher() {
+       ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+       ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+-      // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++      // Calculate (tmp1 + (((ripreg ^ (ripreg >> 13)) & L1_ENTRIES_MASK) << 4)) for the address
+       // L1Mask is pre-shifted.
+-      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++      eor(ARMEmitter::Size::i64Bit, TMP4, TMP3, TMP3, ARMEmitter::ShiftType::LSR, 13);
++      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+       add(TMP1, TMP1, TMP2);
+ 
+       ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index c418630..d48a25e 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -186,7 +186,8 @@ DEF_OP(ExitFunction) {
+         (void)Bind(&TFUnset);
+       }
+ 
+-      EmitLinkedBranch(NewRIP, Op->Hint == IR::BranchHint::Call, Op->PatchSiteAddress, Op->PatchSiteSize);
++      const bool IsLinkedCall = Op->Hint == IR::BranchHint::Call && !Op->CallReturnBlock.IsInvalid();
++      EmitLinkedBranch(NewRIP, IsLinkedCall, Op->PatchSiteAddress, Op->PatchSiteSize);
+       (void)Bind(&l_CallReturn);
+ #ifdef ARCHITECTURE_arm64ec
+     }
+@@ -216,18 +217,23 @@ DEF_OP(ExitFunction) {
+     }
+ 
+     if (Op->Hint == IR::BranchHint::Return) {
+-      // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
++      ARMEmitter::ForwardLabel CallRetMiss;
++      // First try to pop from the call-ret stack; on miss fall back to L1/dispatcher with br(TMP2)
++      // so the hardware RSB is only popped when paired with CallRetSP.
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+       sub(TMP1, TMP1, RipReg.X());
+-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &CallRetMiss);
++      ret(TMP2);
++      (void)Bind(&CallRetMiss);
+     }
+ 
+     // L1 Cache
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+ 
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++    // Calculate (tmp1 + (((ripreg ^ (ripreg >> 13)) & L1_ENTRIES_MASK) << 4)) for the address
+     // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    eor(ARMEmitter::Size::i64Bit, TMP4, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 13);
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+     add(TMP1, TMP1, TMP2);
+ 
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+@@ -240,19 +246,18 @@ DEF_OP(ExitFunction) {
+ 
+     (void)Bind(&SkipFullLookup);
+     if (Op->Hint == IR::BranchHint::Call) {
+-      ARMEmitter::ForwardLabel l_CallReturn;
+       if (!Op->CallReturnBlock.IsInvalid()) {
++        ARMEmitter::ForwardLabel l_CallReturn;
+         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+         (void)adr(TMP1, &l_CallReturn);
+         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++        blr(TMP2);
++        (void)Bind(&l_CallReturn);
+       } else {
+         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++        br(TMP2);
+       }
+-      blr(TMP2);
+-      (void)Bind(&l_CallReturn);
+-    } else if (Op->Hint == IR::BranchHint::Return) {
+-      ret(TMP2);
+     } else {
+       br(TMP2);
+     }
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index e54ed23..3b16733 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -219,9 +219,13 @@ public:
+     Shared = &NewMap;
+   }
+ 
++  size_t L1Index(uint64_t Address) const {
++    return (Address ^ (Address >> 13)) & L1PointerMask;
++  }
++
+   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
+     if (L1Entry.GuestCode == Address) {
+       return L1Entry.HostCode;
+     }
+@@ -367,7 +371,7 @@ public:
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+     // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
+     if (L1Entry.GuestCode == Address) {
+       L1Entry.GuestCode = 0;
+       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+@@ -457,7 +461,7 @@ public:
+ 
+ private:
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(GuestAddress)];
+     L1Entry.GuestCode = GuestAddress;
+     L1Entry.HostCode = HostCode;
+   }

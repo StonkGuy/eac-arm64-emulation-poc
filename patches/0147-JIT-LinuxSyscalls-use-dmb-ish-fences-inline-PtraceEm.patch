@@ -1,0 +1,413 @@
+From 02a2eae831085ff8b06243d9ce51aa23e16e98ce Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:17:16 +0100
+Subject: [PATCH] JIT/LinuxSyscalls: use dmb ish* fences, inline PtraceEmu fast
+ path, and lock-free SUD trap checks
+
+---
+ FEXCore/Source/Interface/Core/DiskCache.h     |  3 +-
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp |  6 +--
+ FEXCore/unittests/APITests/DiskCache.cpp      |  2 +-
+ .../LinuxSyscalls/PtraceEmu.cpp               | 49 ++++++++++++-------
+ .../LinuxEmulation/LinuxSyscalls/PtraceEmu.h  | 17 ++++++-
+ .../LinuxSyscalls/SignalDelegator.cpp         | 43 +++++++++++-----
+ .../LinuxSyscalls/SignalDelegator.h           |  1 +
+ .../LinuxEmulation/LinuxSyscalls/Syscalls.cpp | 14 ++++--
+ 8 files changed, 94 insertions(+), 41 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index bb0389a..d6646a5 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -335,7 +335,8 @@ namespace DiskCache {
+   // Revision 2: stop coalescing OP_PUSH/OP_POP across OP_GUESTOPCODE boundaries.
+   // Revision 3: expand DeadFlagCalculationElimination::FoldBranch and fix SVE256 VExtractToGPR upper-lane extraction.
+   // Revision 4: classify OP_TESTZ, expand FoldBranch (UGT/ULE, cfinv peel, zero-extended <32b), L1 hash, and RSB pairing.
+-  static constexpr uint16_t FormatVersion = 0x8000 | (4 << 8) | 43;
++  // Revision 5: emit inner-shareable dmb ish* barriers for x86 fences.
++  static constexpr uint16_t FormatVersion = 0x8000 | (5 << 8) | 43;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index edca2ef..854a862 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -48,9 +48,9 @@ DEF_OP(GuestOpcode) {
+ DEF_OP(Fence) {
+   auto Op = IROp->C<IR::IROp_Fence>();
+   switch (Op->Fence) {
+-  case IR::FenceType::Load: dmb(ARMEmitter::BarrierScope::LD); break;
+-  case IR::FenceType::LoadStore: dmb(ARMEmitter::BarrierScope::SY); break;
+-  case IR::FenceType::Store: dmb(ARMEmitter::BarrierScope::ST); break;
++  case IR::FenceType::Load: dmb(ARMEmitter::BarrierScope::ISHLD); break;
++  case IR::FenceType::LoadStore: dmb(ARMEmitter::BarrierScope::ISH); break;
++  case IR::FenceType::Store: dmb(ARMEmitter::BarrierScope::ISHST); break;
+   case IR::FenceType::Inst: isb(); break;
+   default: LOGMAN_MSG_A_FMT("Unknown Fence: {}", Op->Fence); break;
+   }
+diff --git a/FEXCore/unittests/APITests/DiskCache.cpp b/FEXCore/unittests/APITests/DiskCache.cpp
+index 00e1e85..fb5acf4 100644
+--- a/FEXCore/unittests/APITests/DiskCache.cpp
++++ b/FEXCore/unittests/APITests/DiskCache.cpp
+@@ -239,7 +239,7 @@ void ConfigureThreadHandlers() {
+ } // namespace
+ 
+ TEST_CASE("DiskCache - FormatVersion unchanged") {
+-  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (4U << 8) | 43U));
++  CHECK(FEXCore::DiskCache::GetFormatVersion() == (0x8000U | (5U << 8) | 43U));
+ }
+ 
+ TEST_CASE("SyscallHandler - Default QueryExecutableRangeAndFileSection delegates cleanly") {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.cpp
+index 99b4e4b..29ba685 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.cpp
+@@ -123,7 +123,6 @@ namespace {
+   constexpr int X86_PTRACE_EVENT_EXEC = 4;
+ 
+   SharedState StaticState {SharedState::MagicValue};
+-  SharedState* Current = &StaticState;
+   thread_local uint64_t PendingRip = 0;
+ 
+   // A syscall entry whose exit stop never happened (rt_sigreturn, ...) is closed before the next entry.
+@@ -216,7 +215,7 @@ namespace {
+ 
+   // Parks the tracee until the tracer resumes it. The host SIGSTOP is what the tracer's wait4() observes.
+   void Stop(uint64_t Nr, const uint64_t Args[6], bool Entry, uint64_t Ret, const uint64_t* Regs) {
+-    SharedState& S = *Current;
++    SharedState& S = *CurrentState;
+     if (!HasHostTracer()) {
+       S.SyscallStops = 0;
+       S.Attached = 0;
+@@ -240,7 +239,7 @@ namespace {
+   // exit stop (or NoOverride).
+   uint64_t ApplyTracerWrites(FEXCore::Core::CpuStateFrame* Frame, bool Entry) {
+     using namespace FEXCore::X86State;
+-    SharedState& S = *Current;
++    SharedState& S = *CurrentState;
+ 
+     if (S.FlushLen) {
+       // The tracer poked guest memory through ptrace; FEX's translated code cache cannot see that.
+@@ -270,6 +269,9 @@ namespace {
+         }
+       } else if (i == Rip) {
+         PendingRip = V;
++        if (V != 0) {
++          AnyPendingRip.store(1, std::memory_order_relaxed);
++        }
+       } else if (i == Rsp) {
+         State.gregs[REG_RSP] = V;
+       } else if (i == FsBase) {
+@@ -293,7 +295,7 @@ namespace {
+ 
+   // Maps the shared state block that a PTRACE_TRACEME child publishes for its tracer.
+   void PublishSharedPage() {
+-    if (Current != &StaticState) {
++    if (CurrentState != &StaticState) {
+       return;
+     }
+     const int fd = OpenSidecar("state", ::getpid(), O_RDWR | O_CREAT | O_TRUNC);
+@@ -304,7 +306,7 @@ namespace {
+       void* Page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+       if (Page != MAP_FAILED) {
+         std::memcpy(Page, &StaticState, sizeof(SharedState));
+-        Current = static_cast<SharedState*>(Page);
++        CurrentState = static_cast<SharedState*>(Page);
+       }
+     }
+     ::close(fd);
+@@ -536,12 +538,15 @@ namespace {
+ // Tracee side
+ // -----------------------------------------------------------------------------------------------------
+ 
++SharedState* CurrentState = &StaticState;
++std::atomic<uint8_t> AnyPendingRip {0};
++
+ bool IsAttached() {
+-  return Current->Attached != 0;
++  return CurrentState->Attached != 0;
+ }
+ 
+ bool WantsSyscallStops() {
+-  return Current->SyscallStops && IsMainThread();
++  return CurrentState->SyscallStops && IsMainThread();
+ }
+ 
+ uint64_t SyscallEntryStop(FEXCore::Core::CpuStateFrame* Frame, uint64_t Nr, const uint64_t Args[6]) {
+@@ -558,7 +563,7 @@ uint64_t SyscallEntryStop(FEXCore::Core::CpuStateFrame* Frame, uint64_t Nr, cons
+   const uint64_t NewNr = Frame->State.gregs[FEXCore::X86State::REG_RAX];
+   // If the tracer resumed with PTRACE_CONT instead of PTRACE_SYSCALL the exit of this syscall is never reported, so
+   // it must not stay open: a later PTRACE_SYSCALL would start with a stale exit stop for it.
+-  Previous.Open = Current->SyscallStops != 0;
++  Previous.Open = CurrentState->SyscallStops != 0;
+   Previous.Nr = NewNr;
+   std::copy(Args, Args + 6, Previous.Args);
+   return NewNr;
+@@ -578,15 +583,18 @@ void OnForkedChild(bool SharesAddressSpace) {
+     return; // a thread: the state block is shared with the (still traced) parent
+   }
+   // A forked child is not traced: leave the parent's shared page and drop the inherited flags.
+-  Current = &StaticState;
++  CurrentState = &StaticState;
+   StaticState.SyscallStops = 0;
+   StaticState.Attached = 0;
+   StaticState.Pending = 0;
++  StaticState.FlushLen = 0;
++  PendingRip = 0;
++  AnyPendingRip.store(0, std::memory_order_relaxed);
+   Previous.Open = false;
+ }
+ 
+ void ApplyPendingFlush(FEXCore::Core::CpuStateFrame* Frame) {
+-  SharedState& S = *Current;
++  SharedState& S = *CurrentState;
+   if (S.FlushLen) {
+     const uint64_t Addr = S.FlushAddr;
+     const uint64_t Len = S.FlushLen;
+@@ -597,7 +605,10 @@ void ApplyPendingFlush(FEXCore::Core::CpuStateFrame* Frame) {
+ 
+ uint64_t TakePendingRip() {
+   const uint64_t Rip = PendingRip;
+-  PendingRip = 0;
++  if (Rip != 0) {
++    PendingRip = 0;
++    AnyPendingRip.store(0, std::memory_order_relaxed);
++  }
+   return Rip;
+ }
+ 
+@@ -605,7 +616,7 @@ bool TryGuestSignalStop(FEXCore::Core::CpuStateFrame* Frame, int Signal) {
+   if (Signal != SIGTRAP && Signal != SIGSEGV) {
+     return false;
+   }
+-  if (!Frame->SynchronousFaultData.FaultToTopAndGeneratedException || !Current->Attached || !IsMainThread()) {
++  if (!Frame->SynchronousFaultData.FaultToTopAndGeneratedException || !CurrentState->Attached || !IsMainThread()) {
+     return false;
+   }
+ 
+@@ -614,9 +625,9 @@ bool TryGuestSignalStop(FEXCore::Core::CpuStateFrame* Frame, int Signal) {
+   BuildRegs(Frame, ~0ULL, false, Frame->State.gregs[FEXCore::X86State::REG_RAX], Regs);
+   Regs[Rip] = Frame->State.rip; // for int3 FEX already points at the next instruction, which matches Linux
+ 
+-  Current->SignalNumber = static_cast<uint64_t>(Signal);
++  CurrentState->SignalNumber = static_cast<uint64_t>(Signal);
+   Stop(~0ULL, NoArgs, false, 0, Regs);
+-  Current->SignalNumber = 0;
++  CurrentState->SignalNumber = 0;
+ 
+   const uint64_t Override = ApplyTracerWrites(Frame, false);
+   if (Override != NoOverride) {
+@@ -629,12 +640,12 @@ bool TryGuestSignalStop(FEXCore::Core::CpuStateFrame* Frame, int Signal) {
+ }
+ 
+ void RecordExecPath(const std::string& GuestPath) {
+-  if (!Current->Attached) {
++  if (!CurrentState->Attached) {
+     return;
+   }
+-  const size_t Len = std::min(GuestPath.size(), sizeof(Current->ExePath) - 1);
+-  std::memcpy(Current->ExePath, GuestPath.data(), Len);
+-  Current->ExePath[Len] = 0;
++  const size_t Len = std::min(GuestPath.size(), sizeof(CurrentState->ExePath) - 1);
++  std::memcpy(CurrentState->ExePath, GuestPath.data(), Len);
++  CurrentState->ExePath[Len] = 0;
+ }
+ 
+ // -----------------------------------------------------------------------------------------------------
+@@ -718,7 +729,7 @@ bool HandleRequest(int Request, pid_t Pid, void* Addr, void* Data, uint64_t* Res
+       // Only a process that really became a tracee publishes its state: a failing PTRACE_TRACEME (already traced,
+       // the common anti-debug probe) has no tracer that would ever remove the /dev/shm file again.
+       PublishSharedPage();
+-      Current->Attached = 1;
++      CurrentState->Attached = 1;
+     }
+     return true;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h
+index 99b83cd..a2d4a5e 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/PtraceEmu.h
+@@ -7,6 +7,7 @@ $end_info$
+ */
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <optional>
+ #include <string>
+@@ -61,6 +62,8 @@ struct SharedState {
+   volatile uint64_t Magic;
+   volatile uint64_t SyscallStops; ///< Tracer resumed with PTRACE_SYSCALL: report syscall entry/exit stops
+   volatile uint64_t Attached;     ///< This process is a ptrace tracee (PTRACE_TRACEME was called)
++  volatile uint64_t FlushAddr;    ///< The tracer wrote tracee memory: invalidate translated code here
++  volatile uint64_t FlushLen;
+   volatile uint64_t Pending;      ///< Tracee is currently parked inside an emulated stop
+   volatile uint64_t PendingIsEntry;
+   volatile uint64_t PendingNr;
+@@ -70,11 +73,21 @@ struct SharedState {
+   volatile uint64_t DebugRegs[8];      ///< x86-64 DR0-DR7 shadow (DR4/DR5 do not exist; see PtraceEmu.cpp)
+   volatile uint64_t DirtyMask;         ///< bit i set: the tracer wrote Regs[i]; apply it when resuming
+   volatile uint64_t SignalNumber;      ///< Non-zero: the pending stop is a signal-delivery stop for this signal
+-  volatile uint64_t FlushAddr;         ///< The tracer wrote tracee memory: invalidate translated code here
+-  volatile uint64_t FlushLen;
+   char ExePath[1024];                  ///< Guest path of the image the tracee is about to execve() (see RecordExecPath)
+ };
+ 
++extern SharedState* CurrentState;
++extern std::atomic<uint8_t> AnyPendingRip;
++
++[[gnu::always_inline]] inline bool IsTraceeActiveFast() {
++  const SharedState* S = CurrentState;
++  return (S->Attached | S->SyscallStops | S->FlushLen) != 0;
++}
++
++[[gnu::always_inline]] inline bool HasPendingRipFast() {
++  return AnyPendingRip.load(std::memory_order_relaxed) != 0;
++}
++
+ // ---------------------------------------------------------------------------------------------------
+ // Tracee side (the process that called PTRACE_TRACEME)
+ // ---------------------------------------------------------------------------------------------------
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 91784c1..309ea38 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -607,6 +607,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+       // If SA_RESETHAND is set, then the signal handler is immediately reset to SIG_DFL.
+       std::lock_guard lk(GuestDelegatorMutex);
+       GuestAction->sigaction_handler.handler = SIG_DFL;
++      if (Signal >= 1 && Signal <= static_cast<int>(MAX_SIGNALS)) {
++        GuestIgnoredMask.fetch_and(~(1ULL << (Signal - 1)), std::memory_order_release);
++      }
+     }
+ 
+     // If this signal is not required by FEX then we can fully uninstall the host handler as well.
+@@ -1170,6 +1173,7 @@ void SignalDelegator::ForceGuestSigSegv(uint64_t BadSP) {
+   // re-raised SIGSEGV would re-enter SetupFrame_x64 with the same bad SP. force_sigsegv resets to SIG_DFL first.
+   SignalHandler& Handler = HostHandlers[SIGSEGV];
+   Handler.GuestAction.sigaction_handler.handler = SIG_DFL;
++  GuestIgnoredMask.fetch_and(~(1ULL << (SIGSEGV - 1)), std::memory_order_release);
+   Handler.OldAction.handler = SIG_DFL;
+   ::signal(SIGSEGV, SIG_DFL);
+ 
+@@ -1243,12 +1247,14 @@ void SignalDelegator::QueueSynchronousTrapSignal(FEX::HLE::ThreadStateObject* Th
+ 
+   bool WasIgnored {};
+   SignalHandler& SignalHandler = HostHandlers[Signal];
+-  if (SignalHandler.GuestAction.sigaction_handler.handler == SIG_IGN && !SignalHandler.Required.load(std::memory_order_relaxed)) {
++  if ((GuestIgnoredMask.load(std::memory_order_acquire) & SignalMask) && !SignalHandler.Required.load(std::memory_order_relaxed)) {
+     ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.OldAction, nullptr, 8);
+     WasIgnored = true;
+   }
+ 
+-  ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), ::getpid(), FHU::Syscalls::gettid(), Signal, Info);
++  const pid_t TGID = Thread->ThreadInfo.PID ? static_cast<pid_t>(Thread->ThreadInfo.PID) : ::getpid();
++  const pid_t TID = Thread->ThreadInfo.TID ? static_cast<pid_t>(Thread->ThreadInfo.TID) : FHU::Syscalls::gettid();
++  ::syscall(SYSCALL_DEF(rt_tgsigqueueinfo), TGID, TID, Signal, Info);
+ 
+   // Reached only if rt_tgsigqueueinfo returned without dispatching into HandleDispatcherGuestSignal.
+   if (WasIgnored) {
+@@ -1261,20 +1267,27 @@ void SignalDelegator::QueueSynchronousTrapSignal(FEX::HLE::ThreadStateObject* Th
+ }
+ 
+ void SignalDelegator::PrepareForcedGuestSignal(FEX::HLE::ThreadStateObject* Thread, int Signal) {
+-  const uint64_t SignalMask = 1ULL << (Signal - 1);
+-  const bool Blocked = Thread->SignalInfo.CurrentSignalMask.Val & SignalMask;
++  if (Signal <= 0 || Signal > static_cast<int>(MAX_SIGNALS)) {
++    return;
++  }
+ 
+-  GuestSigAction Action {};
+-  RegisterGuestSignalHandler(Signal, nullptr, &Action);
+-  const bool Ignored = Action.sigaction_handler.handler == SIG_IGN;
++  const uint64_t SignalMask = 1ULL << (Signal - 1);
++  const bool Blocked = (Thread->SignalInfo.CurrentSignalMask.Val & SignalMask) != 0;
++  const bool MaybeIgnored = (GuestIgnoredMask.load(std::memory_order_acquire) & SignalMask) != 0;
+ 
+-  if (!Blocked && !Ignored) {
++  if (!Blocked && !MaybeIgnored) [[likely]] {
+     return;
+   }
+ 
+-  // force_sig_info_to_task(): a forced signal that is blocked or ignored gets the default disposition and is unblocked.
+-  Action.sigaction_handler.handler = SIG_DFL;
+-  RegisterGuestSignalHandler(Signal, &Action, nullptr);
++  if (MaybeIgnored) {
++    GuestSigAction Action {};
++    RegisterGuestSignalHandler(Signal, nullptr, &Action);
++    if (Action.sigaction_handler.handler == SIG_IGN) {
++      // force_sig_info_to_task(): a forced signal that is ignored gets the default disposition.
++      Action.sigaction_handler.handler = SIG_DFL;
++      RegisterGuestSignalHandler(Signal, &Action, nullptr);
++    }
++  }
+   if (Blocked) {
+     GuestSigProcMask(Thread, SIG_UNBLOCK, &SignalMask, nullptr);
+   }
+@@ -1557,6 +1570,14 @@ uint64_t SignalDelegator::RegisterGuestSignalHandler(int Signal, const GuestSigA
+     }
+ 
+     HostHandlers[Signal].GuestAction = *Action;
++    if (Signal >= 1 && Signal <= static_cast<int>(MAX_SIGNALS)) {
++      const uint64_t Bit = 1ULL << (Signal - 1);
++      if (Action->sigaction_handler.handler == SIG_IGN) {
++        GuestIgnoredMask.fetch_or(Bit, std::memory_order_release);
++      } else {
++        GuestIgnoredMask.fetch_and(~Bit, std::memory_order_release);
++      }
++    }
+     // Only attempt to install a new thunk handler if we were installing a new guest action
+     if (!InstallHostThunk(Signal)) {
+       UpdateHostThunk(Signal);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 149087d..75a0b48 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -209,6 +209,7 @@ private:
+ 
+   std::array<SignalHandler, MAX_SIGNALS + 1> HostHandlers {};
+   std::atomic<uint64_t> RequiredSignalsMask {0};
++  std::atomic<uint64_t> GuestIgnoredMask {0};
+   static_assert(std::atomic<uint64_t>::is_always_lock_free);
+ 
+   FEX::VDSO::VDSOEntrypoints VDSOPointers {};
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index 8ab5017..a232530 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -889,7 +889,7 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
+   // Emulated ptrace syscall stops: a tracer that resumed us with PTRACE_SYSCALL sees entry/exit stops with the
+   // x86-64 view of the syscall (see PtraceEmu.h).
+   uint64_t TraceArgs[6] {};
+-  const bool ReportStops = Is64Bit && PtraceEmu::WantsSyscallStops();
++  const bool ReportStops = Is64Bit && PtraceEmu::IsTraceeActiveFast() && PtraceEmu::WantsSyscallStops();
+   if (ReportStops) {
+     for (unsigned i = 0; i < 6; ++i) {
+       TraceArgs[i] = GetArg(Is64Bit, Frame, i + 1);
+@@ -937,7 +937,9 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
+ #endif
+ 
+   if constexpr (Is64Bit) {
+-    PtraceEmu::ApplyPendingFlush(Frame);
++    if (PtraceEmu::IsTraceeActiveFast()) [[unlikely]] {
++      PtraceEmu::ApplyPendingFlush(Frame);
++    }
+     // clone/fork/vfork/clone3 returned 0: this is the child. A forked child is not traced.
+     if (Result == 0 && (SyscallNum == 56 || SyscallNum == 57 || SyscallNum == 58 || SyscallNum == 435)) {
+       constexpr uint64_t CloneVM = 0x100;
+@@ -970,8 +972,12 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
+ 
+   // Skip past the `syscall` or `int 0x80` instruction (both are 2 bytes) unless a ptrace tracer rewrote RIP.
+   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+-  if (const uint64_t NewRip = PtraceEmu::TakePendingRip()) {
+-    Thread->Thread->CurrentFrame->State.rip = NewRip;
++  if (PtraceEmu::HasPendingRipFast()) [[unlikely]] {
++    if (const uint64_t NewRip = PtraceEmu::TakePendingRip()) {
++      Thread->Thread->CurrentFrame->State.rip = NewRip;
++    } else {
++      Thread->Thread->CurrentFrame->State.rip += 2;
++    }
+   } else {
+     Thread->Thread->CurrentFrame->State.rip += 2;
+   }

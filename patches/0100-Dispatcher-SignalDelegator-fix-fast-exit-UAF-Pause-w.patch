@@ -1,0 +1,643 @@
+From 7e596f1f6650f2eb978105cc0f1650b539c9da89 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:43:25 +0100
+Subject: [PATCH] Dispatcher,SignalDelegator: fix fast-exit UAF/Pause window
+ and add tests
+
+Address all review items on the Dispatcher fast L3 lookup path:
+
+1. Avoid InlineJITBlockHeader UAF after CodeBuffer rotation:
+   - Add RestoreRIP = true parameter to SignalDelegator::SpillSRA and
+     pass RestoreRIP = false from IsAddressInFastLookupExit, since
+     Frame->State.rip already holds the target guest RIP in Dispatcher.
+   - Clear ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0
+     in CPUBackend::SyncCodeBufferUpdateSlow and Arm64JITCore::ClearCache
+     when rotating off a superseded CodeBuffer, and guard !BlockBegin
+     explicitly in GetFrameBlockInfo.
+
+2. Cover the full fast-exit window for Pause/Stop/traps without double spill:
+   - Start FastLookupInterruptFaultAddress at l_Done (before
+     EmitSignalGuardExit's ldr/sub/str) and record
+     FastLookupMissBranchAddress before l_Miss's trailing b(&l_Done).
+   - Route SignalEvent::Pause and Stop in IsAddressInFastLookupExit
+     directly to ThreadPauseHandlerAddressSpillSRA /
+     ThreadStopHandlerAddressSpillSRA without calling SpillSRA in
+     HandleSignalPause.
+   - Document host FPCR state (AH/FIZ/NEP active) on
+     ContextImpl::LookupExistingBlockFast.
+
+3. Add tests covering Dispatcher::NoBlock fast L3 lookup & signals:
+   - Add FEXCore/unittests/APITests/DispatcherFastLookup.cpp exercising
+     both l_Miss backward b(&l_Done) and fast L3 hit (x64 & x32,
+     all GPRs, XMMs, EFLAGS, CALL/RET callret_sp, and SignalDelegatorConfig),
+     plus extend SyncCodeBufferUpdate.cpp for InlineJITBlockHeader clearing.
+   - Add eac-tests/l1-miss-fast-l3 test exercising L1-conflict fast L3
+     hits under SIGALRM and multi-thread tgkill/munmap contention.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Core/CPUBackend.cpp  |   2 +
+ FEXCore/Source/Interface/Core/Core.cpp        |  13 +-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |   5 +-
+ .../Interface/Core/Dispatcher/Dispatcher.h    |   1 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |   1 +
+ .../include/FEXCore/Core/SignalDelegator.h    |   5 +-
+ .../APITests/DispatcherFastLookup.cpp         | 363 ++++++++++++++++++
+ .../APITests/SyncCodeBufferUpdate.cpp         |   9 +-
+ .../LinuxSyscalls/SignalDelegator.cpp         |  21 +-
+ .../LinuxSyscalls/SignalDelegator.h           |   8 +-
+ 10 files changed, 404 insertions(+), 24 deletions(-)
+ create mode 100644 FEXCore/unittests/APITests/DispatcherFastLookup.cpp
+
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ec8cb06..93b3f03 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -350,6 +350,8 @@ namespace CPU {
+       if (ThreadState->CallRetStackBase) {
+         Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+       }
++      // Prev may be freed once SignalHandlerRefCounter == 0; clear any stale header pointer into it.
++      ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
+       auto lk = ThreadState->LookupCache->AcquireWriteLock();
+       ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+       return true;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 1718c1e..a951305 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -123,14 +123,13 @@ struct GetFrameBlockInfoResult {
+ };
+ static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* Frame) {
+   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
+-
+-  if (InlineHeader) {
+-    auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
+-    return {InlineHeader, InlineTail};
++  if (!BlockBegin) {
++    return {nullptr, nullptr};
+   }
+ 
+-  return {InlineHeader, nullptr};
++  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
++  auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(BlockBegin + InlineHeader->OffsetToBlockTail);
++  return {InlineHeader, InlineTail};
+ }
+ 
+ bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) {
+@@ -869,6 +868,8 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
++// Note: Called under preserve_all ABI without resetting host FPCR (AH/FIZ/NEP remain active).
++// Keep this function and its uncontended path free of FP/SIMD operations sensitive to host FPCR.
+ FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
+                                                                          uint64_t GuestRIP) {
+   if constexpr (BLOCK_DEBUGGING) {
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 431e026..7a11858 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -386,7 +386,8 @@ void Dispatcher::EmitDispatcher() {
+       });
+ 
+       (void)Bind(&l_Done);
+-      FastLookupInterruptFaultAddress = EmitSignalGuardExit();
++      FastLookupInterruptFaultAddress = GetCursorAddress<uint64_t>();
++      (void)EmitSignalGuardExit();
+       br(TMP1);
+       FastLookupInterruptFaultEnd = GetCursorAddress<uint64_t>();
+ 
+@@ -421,6 +422,7 @@ void Dispatcher::EmitDispatcher() {
+       }
+ 
+       FillStaticRegs();
++      FastLookupMissBranchAddress = GetCursorAddress<uint64_t>();
+       (void)b(&l_Done);
+     } else
+ #endif
+@@ -2861,6 +2863,7 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
+ 
+     .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
+     .FastLookupInterruptFaultEnd = FastLookupInterruptFaultEnd,
++    .FastLookupMissBranchAddress = FastLookupMissBranchAddress,
+ 
+     // SRA information.
+     .SRAGPRCount = GPRCount,
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 92dff03..0221664 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -92,6 +92,7 @@ private:
+   uint64_t GuestSignal_SynchronousFault {};
+   uint64_t FastLookupInterruptFaultAddress {};
+   uint64_t FastLookupInterruptFaultEnd {};
++  uint64_t FastLookupMissBranchAddress {};
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index ddad0e8..004edd3 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -683,6 +683,7 @@ void Arm64JITCore::ClearCache() {
+   auto PrevCodeBuffer = CurrentCodeBuffer;
+   auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
+ 
++  ThreadState->CurrentFrame->State.InlineJITBlockHeader = 0;
+   auto CodeBuffer = AcquireNewSharedCodeBuffer();
+   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
+ }
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index a21a4ee..8113cc2 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -46,10 +46,11 @@ struct SignalDelegatorConfig {
+   uint64_t ThreadStopHandlerAddressSpillSRA;
+   uint64_t ThreadStopHandlerAddress {};
+ 
+-  // InterruptFaultPage store PC and exclusive end (covering trailing br) on Dispatcher's fast L3 lookup exit,
+-  // where non-clobbered SRA registers remain live.
++  // Inclusive start (l_Done) and exclusive end (after trailing br(TMP1)) of Dispatcher's fast L3 lookup exit,
++  // plus the miss-path branch back to l_Done, where all SRA registers remain live.
+   uint64_t FastLookupInterruptFaultAddress {};
+   uint64_t FastLookupInterruptFaultEnd {};
++  uint64_t FastLookupMissBranchAddress {};
+ 
+   // SRA information.
+   uint16_t SRAGPRCount;
+diff --git a/FEXCore/unittests/APITests/DispatcherFastLookup.cpp b/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
+new file mode 100644
+index 0000000..373823c
+--- /dev/null
++++ b/FEXCore/unittests/APITests/DispatcherFastLookup.cpp
+@@ -0,0 +1,363 @@
++// SPDX-License-Identifier: MIT
++#include <catch2/catch_test_macros.hpp>
++
++#include "Interface/Context/Context.h"
++#include "Interface/Core/LookupCache.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/HostFeatures.h>
++#include <FEXCore/Core/SignalDelegator.h>
++#include <FEXCore/Core/X86Enums.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/CompilerDefs.h>
++#include <FEXCore/fextl/memory.h>
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <sys/mman.h>
++
++namespace {
++class DispatcherTestSyscallHandler final : public FEXCore::HLE::SyscallHandler {
++public:
++  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
++
++  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return {0, UINT64_MAX, true};
++  }
++
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
++    return std::nullopt;
++  }
++};
++
++struct MappedRegion {
++  uint8_t* Ptr {static_cast<uint8_t*>(MAP_FAILED)};
++  size_t Size {};
++
++  ~MappedRegion() {
++    if (Ptr != MAP_FAILED && Size) {
++      munmap(Ptr, Size);
++    }
++  }
++
++  MappedRegion() = default;
++  MappedRegion(const MappedRegion&) = delete;
++  MappedRegion& operator=(const MappedRegion&) = delete;
++
++  bool Allocate(size_t ReqSize, bool Below4GiB) {
++    Size = ReqSize;
++    if (!Below4GiB) {
++      Ptr = static_cast<uint8_t*>(mmap(nullptr, ReqSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++      return Ptr != MAP_FAILED;
++    }
++
++#ifdef MAP_FIXED_NOREPLACE
++    for (uintptr_t Hint = 0x20000000ULL; Hint < 0x70000000ULL; Hint += 0x01000000ULL) {
++      void* Res = mmap(reinterpret_cast<void*>(Hint), ReqSize, PROT_READ | PROT_WRITE | PROT_EXEC,
++                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++      if (Res != MAP_FAILED) {
++        Ptr = static_cast<uint8_t*>(Res);
++        return true;
++      }
++    }
++#endif
++    void* Res =
++      mmap(reinterpret_cast<void*>(0x20000000ULL), ReqSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (Res != MAP_FAILED && (reinterpret_cast<uintptr_t>(Res) + ReqSize) <= 0x1'0000'0000ULL) {
++      Ptr = static_cast<uint8_t*>(Res);
++      return true;
++    }
++    if (Res != MAP_FAILED) {
++      munmap(Res, ReqSize);
++    }
++    return false;
++  }
++};
++
++struct DispatcherFastLookupFixture {
++  explicit DispatcherFastLookupFixture(bool Is64Bit)
++    : Is64BitMode(Is64Bit) {
++    FEXCore::Config::Initialize();
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "1");
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "0");
++
++    FEXCore::HostFeatures Features {};
++    Features.DCacheLineLog2 = 4;
++    Features.ProcessFeatures.Is64BitMode = Is64Bit ? 1 : 0;
++    Features.SupportsPreserveAllABI = FEXCORE_HAS_PRESERVE_ALL_ATTR;
++    Features.ProcessFeatures.SupportsSVE256 = 0;
++
++    CTX = FEXCore::Context::Context::CreateNewContext(Features);
++    CTX->EnableExitOnHLT();
++    CTX->SetSignalDelegator(&SignalDelegator);
++    CTX->SetSyscallHandler(&SyscallHandler);
++    REQUIRE(CTX->InitCore());
++  }
++
++  ~DispatcherFastLookupFixture() {
++    for (auto* Thread : Threads) {
++      if (Thread) {
++        CTX->DestroyThread(Thread);
++      }
++    }
++    CTX.reset();
++    FEXCore::Config::Shutdown();
++  }
++
++  FEXCore::Core::InternalThreadState* CreateInitializedThread(std::array<uint64_t, 64>& CallRetStack, uintptr_t StackTop) {
++    auto* Thread = CTX->CreateThread(nullptr);
++    REQUIRE(Thread != nullptr);
++    Threads.push_back(Thread);
++
++    auto* Frame = Thread->CurrentFrame;
++    auto& GDT = GDTs[Threads.size() - 1];
++    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = GDT.data();
++    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = GDT.data();
++
++    Frame->State.cs_idx = Is64BitMode ? FEXCore::Core::CPUState::DEFAULT_USER_CS_SEL : FEXCore::Core::CPUState::DEFAULT_USER32_CS_SEL;
++    auto* CS = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
++    FEXCore::Core::CPUState::SetGDTBase(CS, 0);
++    FEXCore::Core::CPUState::SetGDTLimit(CS, 0xF'FFFFU);
++    CS->L = Is64BitMode ? 1 : 0;
++    CS->D = Is64BitMode ? 0 : 1;
++    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CS);
++
++    Frame->State.ss_idx = FEXCore::Core::CPUState::DEFAULT_USER_DS_SEL;
++    auto* SS = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.ss_idx);
++    FEXCore::Core::CPUState::SetGDTBase(SS, 0);
++    FEXCore::Core::CPUState::SetGDTLimit(SS, 0xF'FFFFU);
++    SS->L = 0;
++    SS->D = 1;
++    Frame->State.ss_cached = 0;
++
++    Frame->State.ds_idx = FEXCore::Core::CPUState::DEFAULT_USER_DS_SEL;
++    Frame->State.es_idx = FEXCore::Core::CPUState::DEFAULT_USER_DS_SEL;
++    Frame->State.ds_cached = 0;
++    Frame->State.es_cached = 0;
++    Frame->State.gregs[FEXCore::X86State::REG_RSP] = StackTop;
++    Frame->State.callret_sp = reinterpret_cast<uintptr_t>(CallRetStack.data() + CallRetStack.size() - 2);
++    return Thread;
++  }
++
++  static bool HasL1Entry(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) {
++    const auto Mask = Thread->LookupCache->GetScaledL1PointerMask() >> 4;
++    const auto* L1 = reinterpret_cast<const FEXCore::LookupCache::LookupCacheEntry*>(Thread->LookupCache->GetL1Pointer());
++    return L1[GuestAddr & Mask].GuestCode == GuestAddr;
++  }
++
++  bool Is64BitMode;
++  FEXCore::SignalDelegator SignalDelegator {};
++  DispatcherTestSyscallHandler SyscallHandler {};
++  fextl::unique_ptr<FEXCore::Context::Context> CTX;
++  std::array<std::array<FEXCore::Core::CPUState::gdt_segment, 32>, 4> GDTs {};
++  fextl::vector<FEXCore::Core::InternalThreadState*> Threads;
++};
++
++constexpr uint32_t EFLAGS_CHECK_MASK = (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC) |
++                                       (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC) |
++                                       (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC);
++} // namespace
++
++#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
++TEST_CASE("Dispatcher - Fast L3 exit SignalDelegatorConfig covers guard exit and miss branch") {
++  DispatcherFastLookupFixture Fixture(true);
++  const auto& Cfg = Fixture.SignalDelegator.GetConfig();
++  CHECK(Cfg.FastLookupInterruptFaultAddress != 0);
++  CHECK(Cfg.FastLookupInterruptFaultEnd > Cfg.FastLookupInterruptFaultAddress);
++  CHECK(Cfg.FastLookupMissBranchAddress > Cfg.FastLookupInterruptFaultEnd);
++}
++
++TEST_CASE("Dispatcher - NoBlock x64 miss backward branch and fast L3 hit preserve all SRA state") {
++  DispatcherFastLookupFixture Fixture(true);
++  MappedRegion Region;
++  REQUIRE(Region.Allocate(0x210000ULL, false));
++
++  // Block 1 (offset 0x1000): jmp rax (FF E0)
++  // Block 2 (offset 0x101000, aliases Block 1 in L1 across all L1 sizes): hlt (F4)
++  // Block 3 (offset 0x2000): call rax (FF D0); hlt (F4)
++  // Block 4 (offset 0x102000): ret (C3)
++  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x1000);
++  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x101000);
++  const uint64_t Block3RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x2000);
++  const uint64_t Block4RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x102000);
++  const uint64_t StackTop = reinterpret_cast<uint64_t>(Region.Ptr + 0xF000);
++
++  Region.Ptr[0x1000] = 0xFF;
++  Region.Ptr[0x1001] = 0xE0;
++  Region.Ptr[0x101000] = 0xF4;
++
++  Region.Ptr[0x2000] = 0xFF;
++  Region.Ptr[0x2001] = 0xD0;
++  Region.Ptr[0x2002] = 0xF4;
++  Region.Ptr[0x102000] = 0xC3;
++
++  std::array<uint64_t, 64> CallRet1 {};
++  std::array<uint64_t, 64> CallRet2 {};
++  auto* Thread1 = Fixture.CreateInitializedThread(CallRet1, StackTop);
++  auto* Thread2 = Fixture.CreateInitializedThread(CallRet2, StackTop - 0x1000);
++
++  auto PopulateState = [&](FEXCore::Core::InternalThreadState* Thread, uint64_t Rip, uint64_t RaxTarget, uint64_t Seed, uint32_t EFlags) {
++    auto* Frame = Thread->CurrentFrame;
++    Frame->State.rip = Rip;
++    Frame->State.gregs[FEXCore::X86State::REG_RAX] = RaxTarget;
++    for (size_t i = FEXCore::X86State::REG_RCX; i <= FEXCore::X86State::REG_R15; ++i) {
++      if (i == FEXCore::X86State::REG_RSP) {
++        continue;
++      }
++      Frame->State.gregs[i] = Seed + (i * 0x0101010101010101ULL);
++    }
++    for (size_t i = 0; i < 16; ++i) {
++      Frame->State.xmm.sse.data[i][0] = Seed ^ (0xA5A5000000000000ULL + i * 0x1111111111111ULL);
++      Frame->State.xmm.sse.data[i][1] = (~Seed) ^ (0x5A5A000000000000ULL + i * 0x2222222222222ULL);
++    }
++    Fixture.CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
++  };
++
++  auto CheckState = [&](FEXCore::Core::InternalThreadState* Thread, uint64_t ExpectedRip, uint64_t ExpectedRax, uint64_t ExpectedRsp,
++                        uint64_t Seed, uint32_t ExpectedEFlags) {
++    const auto* Frame = Thread->CurrentFrame;
++    CHECK(Frame->State.rip == ExpectedRip);
++    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == ExpectedRax);
++    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RSP] == ExpectedRsp);
++    for (size_t i = FEXCore::X86State::REG_RCX; i <= FEXCore::X86State::REG_R15; ++i) {
++      if (i == FEXCore::X86State::REG_RSP) {
++        continue;
++      }
++      CHECK(Frame->State.gregs[i] == (Seed + (i * 0x0101010101010101ULL)));
++    }
++    for (size_t i = 0; i < 16; ++i) {
++      CHECK(Frame->State.xmm.sse.data[i][0] == (Seed ^ (0xA5A5000000000000ULL + i * 0x1111111111111ULL)));
++      CHECK(Frame->State.xmm.sse.data[i][1] == ((~Seed) ^ (0x5A5A000000000000ULL + i * 0x2222222222222ULL)));
++    }
++    const uint32_t GotFlags = Fixture.CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
++    CHECK((GotFlags & EFLAGS_CHECK_MASK) == (ExpectedEFlags & EFLAGS_CHECK_MASK));
++    CHECK(Frame->State.DeferredSignalRefCount.Load() == 0);
++  };
++
++  // Thread1 misses L3, compiles Block1 & Block2, and takes backward b(&l_Done).
++  constexpr uint32_t Flags1 = (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC) |
++                              (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC) |
++                              (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC);
++  PopulateState(Thread1, Block1RIP, Block2RIP, 0x1122334455667788ULL, Flags1);
++  Fixture.CTX->ExecuteThread(Thread1);
++  CheckState(Thread1, Block2RIP, Block2RIP, StackTop, 0x1122334455667788ULL, Flags1);
++
++  // Thread2 has an empty L1 and L2 disabled: both Block1 and Block2 enter NoBlock -> Fast L3 Hit.
++  size_t CompiledCountBefore = 0;
++  {
++    auto lk = Thread1->LookupCache->AcquireReadLock();
++    CompiledCountBefore = Thread1->LookupCache->Shared->BlockList.size();
++  }
++  REQUIRE_FALSE(Fixture.HasL1Entry(Thread2, Block1RIP));
++  REQUIRE_FALSE(Fixture.HasL1Entry(Thread2, Block2RIP));
++
++  constexpr uint32_t Flags2 = (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC) |
++                              (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC);
++  PopulateState(Thread2, Block1RIP, Block2RIP, 0xCAFEBABE12340000ULL, Flags2);
++  Fixture.CTX->ExecuteThread(Thread2);
++  CheckState(Thread2, Block2RIP, Block2RIP, StackTop - 0x1000, 0xCAFEBABE12340000ULL, Flags2);
++  CHECK(Fixture.HasL1Entry(Thread2, Block2RIP));
++  {
++    auto lk = Thread1->LookupCache->AcquireReadLock();
++    CHECK(Thread1->LookupCache->Shared->BlockList.size() == CompiledCountBefore);
++  }
++
++  // Exercise CALL/RET (callret_sp preservation) through NoBlock l_Miss and Fast L3 Hit.
++  const uint64_t InitialCallRetSP2 = Thread2->CurrentFrame->State.callret_sp;
++  PopulateState(Thread1, Block3RIP, Block4RIP, 0x0F0E0D0C0B0A0908ULL, Flags1);
++  Fixture.CTX->ExecuteThread(Thread1);
++  CHECK(Thread1->CurrentFrame->State.rip == Block3RIP + 2);
++
++  PopulateState(Thread2, Block3RIP, Block4RIP, 0x123456789ABCDEF0ULL, Flags2);
++  Fixture.CTX->ExecuteThread(Thread2);
++  CheckState(Thread2, Block3RIP + 2, Block4RIP, StackTop - 0x1000, 0x123456789ABCDEF0ULL, Flags2);
++  CHECK(Thread2->CurrentFrame->State.callret_sp == InitialCallRetSP2);
++}
++
++TEST_CASE("Dispatcher - NoBlock x32 miss backward branch and fast L3 hit preserve all SRA state") {
++  DispatcherFastLookupFixture Fixture(false);
++  MappedRegion Region;
++  REQUIRE(Region.Allocate(0x210000ULL, true));
++
++  const uint64_t Block1RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x1000);
++  const uint64_t Block2RIP = reinterpret_cast<uint64_t>(Region.Ptr + 0x101000);
++  const uint64_t StackTop = reinterpret_cast<uint64_t>(Region.Ptr + 0xF000);
++  REQUIRE(Block2RIP < 0x1'0000'0000ULL);
++
++  // jmp eax (FF E0) -> hlt (F4)
++  Region.Ptr[0x1000] = 0xFF;
++  Region.Ptr[0x1001] = 0xE0;
++  Region.Ptr[0x101000] = 0xF4;
++
++  std::array<uint64_t, 64> CallRet1 {};
++  std::array<uint64_t, 64> CallRet2 {};
++  auto* Thread1 = Fixture.CreateInitializedThread(CallRet1, StackTop);
++  auto* Thread2 = Fixture.CreateInitializedThread(CallRet2, StackTop - 0x1000);
++
++  auto PopulateX32 = [&](FEXCore::Core::InternalThreadState* Thread, uint32_t Seed, uint32_t EFlags) {
++    auto* Frame = Thread->CurrentFrame;
++    Frame->State.rip = Block1RIP;
++    Frame->State.gregs[FEXCore::X86State::REG_RAX] = Block2RIP;
++    for (size_t i = FEXCore::X86State::REG_RCX; i <= FEXCore::X86State::REG_RDI; ++i) {
++      if (i == FEXCore::X86State::REG_RSP) {
++        continue;
++      }
++      Frame->State.gregs[i] = static_cast<uint32_t>(Seed + i * 0x11110001U);
++    }
++    for (size_t i = 0; i < 8; ++i) {
++      Frame->State.xmm.sse.data[i][0] = Seed ^ (0xDEAD000000000000ULL + i * 0x10101010101ULL);
++      Frame->State.xmm.sse.data[i][1] = (~static_cast<uint64_t>(Seed)) ^ (0xBEEF000000000000ULL + i * 0x20202020202ULL);
++    }
++    Fixture.CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
++  };
++
++  auto CheckX32 = [&](FEXCore::Core::InternalThreadState* Thread, uint64_t ExpectedRsp, uint32_t Seed, uint32_t ExpectedEFlags) {
++    const auto* Frame = Thread->CurrentFrame;
++    CHECK(Frame->State.rip == Block2RIP);
++    CHECK(static_cast<uint32_t>(Frame->State.gregs[FEXCore::X86State::REG_RAX]) == static_cast<uint32_t>(Block2RIP));
++    CHECK(static_cast<uint32_t>(Frame->State.gregs[FEXCore::X86State::REG_RSP]) == static_cast<uint32_t>(ExpectedRsp));
++    for (size_t i = FEXCore::X86State::REG_RCX; i <= FEXCore::X86State::REG_RDI; ++i) {
++      if (i == FEXCore::X86State::REG_RSP) {
++        continue;
++      }
++      CHECK(static_cast<uint32_t>(Frame->State.gregs[i]) == static_cast<uint32_t>(Seed + i * 0x11110001U));
++    }
++    for (size_t i = 0; i < 8; ++i) {
++      CHECK(Frame->State.xmm.sse.data[i][0] == (Seed ^ (0xDEAD000000000000ULL + i * 0x10101010101ULL)));
++      CHECK(Frame->State.xmm.sse.data[i][1] == ((~static_cast<uint64_t>(Seed)) ^ (0xBEEF000000000000ULL + i * 0x20202020202ULL)));
++    }
++    const uint32_t GotFlags = Fixture.CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
++    CHECK((GotFlags & EFLAGS_CHECK_MASK) == (ExpectedEFlags & EFLAGS_CHECK_MASK));
++    CHECK(Frame->State.DeferredSignalRefCount.Load() == 0);
++  };
++
++  constexpr uint32_t Flags1 = (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC) |
++                              (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC);
++  PopulateX32(Thread1, 0x33445566U, Flags1);
++  Fixture.CTX->ExecuteThread(Thread1);
++  CheckX32(Thread1, StackTop, 0x33445566U, Flags1);
++
++  size_t CompiledCountBefore = 0;
++  {
++    auto lk = Thread1->LookupCache->AcquireReadLock();
++    CompiledCountBefore = Thread1->LookupCache->Shared->BlockList.size();
++  }
++  REQUIRE_FALSE(Fixture.HasL1Entry(Thread2, Block1RIP));
++
++  constexpr uint32_t Flags2 = (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) |
++                              (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC);
++  PopulateX32(Thread2, 0x778899AAU, Flags2);
++  Fixture.CTX->ExecuteThread(Thread2);
++  CheckX32(Thread2, StackTop - 0x1000, 0x778899AAU, Flags2);
++  {
++    auto lk = Thread1->LookupCache->AcquireReadLock();
++    CHECK(Thread1->LookupCache->Shared->BlockList.size() == CompiledCountBefore);
++  }
++}
++#endif
+diff --git a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+index 03eb9d6..ac1735c 100644
+--- a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
++++ b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+@@ -159,15 +159,22 @@ TEST_CASE_METHOD(SyncCodeBufferFixture, "LookupExistingBlockFast - syncs rotated
+     SharedA->AddBlockMapping(GuestRIP, Pages, reinterpret_cast<void*>(0xCAFE0000ULL), lk);
+   }
+ 
++  Thread2->CurrentFrame->State.InlineJITBlockHeader = 0xDEADBEEF0000ULL;
++  Thread2->CurrentFrame->State.rip = GuestRIP;
++
++  Thread1->CurrentFrame->State.InlineJITBlockHeader = 0xCAFEBABE0000ULL;
+   Thread1->CPUBackend->ClearCache();
++  CHECK(Thread1->CurrentFrame->State.InlineJITBlockHeader == 0);
+   REQUIRE(Thread1->LookupCache->Shared != SharedA);
+   REQUIRE(Thread2->LookupCache->Shared == SharedA);
+   REQUIRE_FALSE(WeakBufferA.expired());
+ 
+   // LookupExistingBlockFast must sync Thread2 to Buffer B before L3 lookup,
+-  // releasing Buffer A and returning 0 instead of Buffer A's stale entry.
++  // clear Thread2's stale InlineJITBlockHeader into Buffer A, release Buffer A, and return 0.
+   CHECK(FEXCore::Context::ContextImpl::LookupExistingBlockFast(CTXImpl, Thread2->CurrentFrame, GuestRIP) == 0);
+   CHECK(Thread2->LookupCache->Shared == Thread1->LookupCache->Shared);
+   CHECK(WeakBufferA.expired());
++  CHECK(Thread2->CurrentFrame->State.InlineJITBlockHeader == 0);
++  CHECK(CTX->RestoreRIPFromHostPC(Thread2, 0x1234ULL) == GuestRIP);
+   CHECK(Thread2->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
+ }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 9675eb1..dffa12c 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -118,9 +118,11 @@ void SignalDelegator::RegisterHostSignalHandler(int Signal, HostSignalDelegatorF
+   FrontendRegisterHostSignalHandler(Signal, Required);
+ }
+ 
+-void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask) {
++void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP) {
+ #ifdef ARCHITECTURE_arm64
+-  Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
++  if (RestoreRIP) {
++    Thread->CurrentFrame->State.rip = CTX->RestoreRIPFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext));
++  }
+ 
+   for (size_t i = 0; i < Config.SRAGPRCount; i++) {
+     const uint8_t SRAIdxMap = Config.SRAGPRMapping[i];
+@@ -393,9 +395,10 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+   }
+ 
+   if (IsAddressInFastLookupExit(ArchHelpers::Context::GetPc(ucontext))) {
+-    // Faulted on the deferred-signal check (or trailing br) on Dispatcher's fast L3 lookup exit:
+-    // non-PreserveAll static registers and flags remain live in host registers and must be spilled before StoreThreadState.
+-    SpillSRA(Thread, ucontext, 0);
++    // Faulted or trapped in Dispatcher's fast L3 lookup exit ([l_Done, br) or l_Miss trailing b(&l_Done)).
++    // Async signals before the DeferredSignalRefCount store remain deferred; deferred delivery on the fault check
++    // and synchronous faults/traps here have live SRA registers and State.rip already holds the target guest RIP.
++    SpillSRA(Thread, ucontext, 0, /*RestoreRIP=*/false);
+   }
+ 
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+@@ -619,16 +622,12 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+ 
+   if (SignalReason == SignalEvent::Pause) {
+     const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+-    const bool InFastExit = IsAddressInFastLookupExit(OldPC);
+-    if (InFastExit) {
+-      SpillSRA(Thread, ucontext, 0);
+-    }
+ 
+     // Store our thread state so we can come back to this
+     StoreThreadState(Thread, Signal, ucontext);
+ 
+-    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || InFastExit) {
+-      // We are in jit (or fast L3 lookup exit where SRA is live), SRA must be spilled
++    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC)) {
++      // We are in jit (or fast L3 lookup exit where SRA is live); let ThreadPauseHandlerAddressSpillSRA spill once.
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
+     } else {
+       // We are in non-jit, SRA is already spilled
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 24cabf6..eae5e23 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -156,7 +156,7 @@ public:
+ 
+   void SaveTelemetry();
+ 
+-  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask);
++  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, bool RestoreRIP = true);
+ 
+ private:
+   enum DefaultBehaviourType {
+@@ -243,8 +243,10 @@ private:
+   }
+ 
+   bool IsAddressInFastLookupExit(uint64_t Address) const {
+-    return Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
+-           Address < Config.FastLookupInterruptFaultEnd;
++    return (Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
++            Address < Config.FastLookupInterruptFaultEnd) ||
++           (Config.FastLookupMissBranchAddress && Address >= Config.FastLookupMissBranchAddress &&
++            Address < Config.FastLookupMissBranchAddress + 4);
+   }
+ 
+   /*

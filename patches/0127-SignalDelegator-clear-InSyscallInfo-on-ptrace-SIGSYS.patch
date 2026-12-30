@@ -1,0 +1,122 @@
+From 3215431db3a6af4d7d9752a1097ef155f322021f Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:21:01 +0100
+Subject: [PATCH] SignalDelegator: clear InSyscallInfo on ptrace SIGSYS, fix
+ SyncHostSignalMaskDeferred TOCTOU and GuestSigSuspend
+
+---
+ .../LinuxSyscalls/SignalDelegator.cpp         | 53 +++++++++++++------
+ .../LinuxSyscalls/SignalDelegator.h           |  2 +
+ 2 files changed, 39 insertions(+), 16 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 313264c..4ea4fd7 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -811,6 +811,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       ArchHelpers::Context::SetSp(
+         UContext, ThreadObject->JITStackSP ? ThreadObject->JITStackSP : Thread->CurrentFrame->ReturningStackLocation);
+     }
++    Thread->CurrentFrame->InSyscallInfo = 0;
+     Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException = false;
+     ArchHelpers::Context::SetPc(UContext, Config.AbsoluteLoopTopAddressFillSRA);
+     ArchHelpers::Context::SetFillSRASingleInst(UContext, false);
+@@ -1612,11 +1613,11 @@ uint64_t SignalDelegator::RegisterGuestSigAltStack(FEX::HLE::ThreadStateObject*
+ 
+ static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
+   // Do we have any pending signals that became unmasked?
+-  uint64_t PendingSignals = ~Thread->SignalInfo.CurrentSignalMask.Val & Thread->SignalInfo.PendingSignals;
+-  if (PendingSignals != 0) {
++  if ((~Thread->SignalInfo.CurrentSignalMask.Val & Thread->SignalInfo.PendingSignals) != 0) {
+     for (int i = 0; i < 64; ++i) {
+-      if (PendingSignals & (1ULL << i)) {
+-        SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::Reraise, i + 1, Thread->SignalInfo.CurrentSignalMask.Val, Thread->SignalInfo.PendingSignals);
++      if ((~Thread->SignalInfo.CurrentSignalMask.Val & Thread->SignalInfo.PendingSignals) & (1ULL << i)) {
++        SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::Reraise, i + 1, Thread->SignalInfo.CurrentSignalMask.Val,
++                      Thread->SignalInfo.PendingSignals);
+         FHU::Syscalls::tgkill(Thread->ThreadInfo.PID, Thread->ThreadInfo.TID, i + 1);
+         // We might not even return here which is spooky
+       }
+@@ -1624,8 +1625,8 @@ static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
+   }
+ }
+ 
+-static void SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint64_t RequiredMask, size_t DeferredCountAtEntry,
+-                                       bool UseSignalMaskFix) {
++void SignalDelegator::SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint64_t RequiredMask, size_t DeferredCountAtEntry,
++                                                 bool UseSignalMaskFix) {
+   const uint64_t HostMask = Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredMask;
+   // Override all deferred frames' restored masks, including frames already queued in outer defer regions.
+   Thread->SignalInfo.DeferredHostMaskOverrideBase = 0;
+@@ -1634,10 +1635,22 @@ static void SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint
+     if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
+       ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+       std::atomic_signal_fence(std::memory_order_seq_cst);
+-      if (UseSignalMaskFix && Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
++      if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountAtEntry) {
+         Thread->SignalInfo.CurrentHostSignalMask = HostMask;
+-        Thread->SignalInfo.CurrentHostSignalMaskValid = true;
++        Thread->SignalInfo.CurrentHostSignalMaskValid = UseSignalMaskFix;
+       } else {
++        // An async signal arrived and pushed onto DeferredSignalFrames around SYS_rt_sigprocmask,
++        // which may have unblocked it. Immediately re-apply its blocked mask until no new frame arrives.
++        while (!Thread->SignalInfo.DeferredSignalFrames.empty()) {
++          const size_t ObservedCount = Thread->SignalInfo.DeferredSignalFrames.size();
++          const uint64_t DeferredMask = GetNewSigMask(Thread->SignalInfo.DeferredSignalFrames.back().Signal);
++          ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &DeferredMask, nullptr, 8);
++          std::atomic_signal_fence(std::memory_order_seq_cst);
++          Thread->SignalInfo.CurrentHostSignalMask = DeferredMask;
++          if (Thread->SignalInfo.DeferredSignalFrames.size() == ObservedCount) {
++            break;
++          }
++        }
+         Thread->SignalInfo.CurrentHostSignalMaskValid = false;
+       }
+     } else {
+@@ -1761,17 +1774,25 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
+   Thread->SignalInfo.CurrentSignalMask.Val = GuestSuspendMask;
+   Thread->SignalInfo.PendingSigSuspendRestore = true;
+ 
+-  sigset_t HostSet {};
+-  sigemptyset(&HostSet);
++  uint64_t Result = static_cast<uint64_t>(-1);
++  int SavedErrno = EINTR;
+   const uint64_t HostSuspendMask = GuestSuspendMask & ~RequiredMask;
+-  for (int32_t i = 0; i < MAX_SIGNALS; ++i) {
+-    if (HostSuspendMask & (1ULL << i)) {
+-      sigaddset(&HostSet, i + 1);
++  if ((Thread->SignalInfo.PendingSignals & ~GuestSuspendMask) != 0) {
++    // Unmask HostSuspendMask and deliver software-pending signals immediately rather than blocking in sigsuspend.
++    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostSuspendMask, nullptr, 8);
++    CheckForPendingSignals(Thread);
++  } else {
++    sigset_t HostSet {};
++    sigemptyset(&HostSet);
++    for (int32_t i = 0; i < MAX_SIGNALS; ++i) {
++      if (HostSuspendMask & (1ULL << i)) {
++        sigaddset(&HostSet, i + 1);
++      }
+     }
+-  }
+ 
+-  uint64_t Result = sigsuspend(&HostSet);
+-  const int SavedErrno = errno;
++    Result = sigsuspend(&HostSet);
++    SavedErrno = errno;
++  }
+ 
+   // Restore Previous signal mask if no waking handler consumed PendingSigSuspendRestore (or without SignalMaskFix),
+   // and resync the kernel mask from sigsuspend's AllBlockMask state.
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index a8f0460..5a55373 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -219,6 +219,8 @@ private:
+   bool SupportsSVE256;
+ 
+   void UpdateRequiredSignalsMask(int Signal, bool Required);
++  void SyncHostSignalMaskDeferred(FEX::HLE::ThreadStateObject* Thread, uint64_t RequiredMask, size_t DeferredCountAtEntry,
++                                  bool UseSignalMaskFix);
+ 
+   // Called from the thunk handler to handle the signal
+   void HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext);

@@ -1,0 +1,525 @@
+From de22e4318c15c158f92e8f14b61a4ad9747f8081 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:34:50 +0100
+Subject: [PATCH] IR/DFE: fix FoldBranch OP_AND width miscompilation and
+ generalize RmifNZCV/AddNZCV/SetSmallNZV folds
+
+---
+ .../RedundantFlagCalculationElimination.cpp   | 133 +++++++---
+ .../APITests/FoldBranchAndVExtract.cpp        | 245 +++++++++++++++++-
+ 2 files changed, 340 insertions(+), 38 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 4e2ef07..f46a0b8 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -161,7 +161,7 @@ private:
+   unsigned FlagsForCondClassType(CondClass Cond);
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+   bool IsFlagPreservingOp(IROp_Header* Op);
+-  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
++  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode, uint32_t FlagsOut);
+   CondClass X86ToArmFloatCond(CondClass X86);
+   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
+   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+@@ -534,13 +534,13 @@ struct BitTestMatch {
+   uint32_t Bit;
+ };
+ 
+-static std::optional<BitTestMatch> MatchSingleBitMask(IRListView& CurrentIR, const IROp_Header* Op, OpSize MaxSize) {
++static std::optional<BitTestMatch> MatchSingleBitMask(IRListView& CurrentIR, const IROp_Header* Op, OpSize EffectiveOpSize, OpSize MaxSize) {
+   auto Match = MatchRegConst(CurrentIR, Op, /*Commutative=*/true);
+   if (!Match) {
+     return std::nullopt;
+   }
+ 
+-  const uint64_t Masked = Match->Const & MaskForSize(Op->Size) & MaskForSize(MaxSize);
++  const uint64_t Masked = Match->Const & MaskForSize(EffectiveOpSize) & MaskForSize(MaxSize);
+   if (!std::has_single_bit(Masked)) {
+     return std::nullopt;
+   }
+@@ -669,7 +669,8 @@ bool DeadFlagCalculationEliminination::IsFlagPreservingOp(IROp_Header* Op) {
+   }
+ }
+ 
+-void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
++void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode,
++                                                  uint32_t FlagsOut) {
+   // Skip past flag-preserving stores/metadata -- they don't read or modify NZCV.
+   auto SkipFlagPreservingBack = [&](Ref Node) {
+     auto PrevWrap = Node->Header.Previous;
+@@ -681,6 +682,69 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+ 
+   Ref PrevNode = SkipFlagPreservingBack(CodeNode);
+   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevNode);
++  if (Prev->Op == OP_RMIFNZCV) {
++    const auto* Rmif = Prev->C<IR::IROp_RmifNZCV>();
++    if ((FlagsOut & Rmif->Mask) != 0) {
++      return;
++    }
++
++    struct RmifCondInfo {
++      uint32_t FlagMask;
++      uint32_t FlagIndex;
++      bool BranchIfSet;
++    };
++
++    const auto Info = [&]() -> std::optional<RmifCondInfo> {
++      switch (Op->Cond) {
++      case CondClass::MI: return RmifCondInfo {FLAG_N, 3, true};
++      case CondClass::PL: return RmifCondInfo {FLAG_N, 3, false};
++      case CondClass::EQ: return RmifCondInfo {FLAG_Z, 2, true};
++      case CondClass::NEQ: return RmifCondInfo {FLAG_Z, 2, false};
++      case CondClass::UGE: return RmifCondInfo {FLAG_C, 1, true};
++      case CondClass::ULT: return RmifCondInfo {FLAG_C, 1, false};
++      case CondClass::VS: return RmifCondInfo {FLAG_V, 0, true};
++      case CondClass::VC: return RmifCondInfo {FLAG_V, 0, false};
++      default: return std::nullopt;
++      }
++    }();
++
++    if (!Info || (Rmif->Mask & Info->FlagMask) == 0) {
++      return;
++    }
++
++    const uint32_t Bit = (Info->FlagIndex + Rmif->Rotate) & 63U;
++    bool Invert = false;
++    Ref SrcNode = CurrentIR.GetNode(Rmif->Src);
++    auto* SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
++
++    Ref DeadXorNode = nullptr;
++    if (SrcOp->Op == OP_XOR && SrcNode->GetUses() == 1 && SrcOp->Size >= OpSize::i8Bit && SrcOp->Size <= OpSize::i64Bit &&
++        Bit < OpSizeAsBits(SrcOp->Size)) {
++      if (auto Match = MatchRegConst(CurrentIR, SrcOp, /*Commutative=*/true)) {
++        Invert = ((Match->Const & MaskForSize(SrcOp->Size)) & (1ULL << Bit)) != 0;
++        DeadXorNode = SrcNode;
++        SrcNode = Match->RegNode;
++        SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
++      }
++    }
++
++    if (!IsGPRNode(SrcOp)) {
++      return;
++    }
++
++    const CondClass BitCond = (Info->BranchIfSet ^ Invert) ? CondClass::TSTNZ : CondClass::TSTZ;
++    FoldToBitBranch(IREmit, CodeNode, Op, SrcNode, Bit, BitCond);
++    RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
++    if (DeadXorNode) {
++      RemoveWithDeadConstArgs(IREmit, CurrentIR, DeadXorNode);
++    }
++    return;
++  }
++
++  if ((FlagsOut & FLAG_NZCV) != 0) {
++    return;
++  }
++
+   if (Prev->Op == OP_AXFLAG) {
+     // Pattern match a branch fed by AXFLAG.
+     CondClass ArmCond = X86ToArmFloatCond(Op->Cond);
+@@ -707,20 +771,27 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+     }
+   }
+ 
+-  if (Prev->Op == OP_SUBNZCV) {
++  if (Prev->Op == OP_SUBNZCV || Prev->Op == OP_ADDNZCV) {
+     if (Prev->Size < OpSize::i8Bit || Prev->Size > OpSize::i64Bit) {
+       return;
+     }
+ 
+-    auto Match = MatchRegConst(CurrentIR, Prev, /*Commutative=*/false);
++    const bool IsAdd = Prev->Op == OP_ADDNZCV;
++    auto Match = MatchRegConst(CurrentIR, Prev, /*Commutative=*/IsAdd);
+     if (!Match || (Match->Const & MaskForSize(Prev->Size)) != 0) {
+       return;
+     }
+ 
+-    if (auto ZeroCond = ZeroBranchCond(Op->Cond)) {
++    // SubNZCV(x, 0) sets C = 1 so ULE == EQ and UGT == NEQ; AddNZCV(x, 0) clears C = 0 so only EQ/NEQ test Z == 1/0.
++    const std::optional<CondClass> ZeroCond =
++      IsAdd ? ((Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) ? std::optional<CondClass>(Op->Cond) : std::nullopt)
++            : ZeroBranchCond(Op->Cond);
++    if (ZeroCond) {
+       auto* Src0Op = CurrentIR.GetOp<IR::IROp_Header>(Match->RegNode);
+       if (Src0Op->Op == OP_AND && Match->RegNode->GetUses() == 1 && Src0Op->Size >= OpSize::i8Bit && Src0Op->Size <= OpSize::i64Bit) {
+-        if (auto BitMatch = MatchSingleBitMask(CurrentIR, Src0Op, Prev->Size)) {
++        // Sub-32-bit OP_AND is lowered as 32-bit `and` on AArch64 without truncating upper bits of the result or immediate.
++        const OpSize EffectiveAndSize = std::max(Src0Op->Size, OpSize::i32Bit);
++        if (auto BitMatch = MatchSingleBitMask(CurrentIR, Src0Op, EffectiveAndSize, Prev->Size)) {
+           FoldToBitBranch(IREmit, CodeNode, Op, BitMatch->Src, BitMatch->Bit, ZeroTestBitCond(*ZeroCond));
+           RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+           RemoveWithDeadConstArgs(IREmit, CurrentIR, Match->RegNode);
+@@ -737,7 +808,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+     }
+ 
+     if (auto BitCond = SignBitCond(Op->Cond)) {
+-      // Subtracting 0 never overflows (V == 0), so N == (N ^ V) == sign bit.
++      // Adding or subtracting 0 never overflows (V == 0), so N == (N ^ V) == sign bit.
+       const uint32_t SignBit = OpSizeAsBits(Prev->Size) - 1;
+       FoldToBitBranch(IREmit, CodeNode, Op, Match->RegNode, SignBit, *BitCond);
+       RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+@@ -764,7 +835,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+         }
+       }
+ 
+-      if (auto BitMatch = MatchSingleBitMask(CurrentIR, Prev, Prev->Size)) {
++      if (auto BitMatch = MatchSingleBitMask(CurrentIR, Prev, Prev->Size, Prev->Size)) {
+         FoldToBitBranch(IREmit, CodeNode, Op, BitMatch->Src, BitMatch->Bit, ZeroTestBitCond(Op->Cond));
+         RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+         return;
+@@ -803,37 +874,29 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+     return;
+   }
+ 
+-  if (Prev->Op == OP_RMIFNZCV) {
+-    const auto* Rmif = Prev->C<IR::IROp_RmifNZCV>();
+-    if (Rmif->Mask != FLAG_C || !(Op->Cond == CondClass::UGE || Op->Cond == CondClass::ULT)) {
++  if (Prev->Op == OP_SETSMALLNZV) {
++    if (Prev->Size != OpSize::i8Bit && Prev->Size != OpSize::i16Bit) {
+       return;
+     }
+ 
+-    const uint32_t Bit = (1U + Rmif->Rotate) & 63U;
+-    bool Invert = false;
+-    Ref SrcNode = CurrentIR.GetNode(Rmif->Src);
+-    auto* SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
+-
+-    Ref DeadXorNode = nullptr;
+-    if (SrcOp->Op == OP_XOR && SrcNode->GetUses() == 1 && SrcOp->Size >= OpSize::i8Bit && SrcOp->Size <= OpSize::i64Bit &&
+-        Bit < OpSizeAsBits(SrcOp->Size)) {
+-      if (auto Match = MatchRegConst(CurrentIR, SrcOp, /*Commutative=*/true)) {
+-        Invert = ((Match->Const & MaskForSize(SrcOp->Size)) & (1ULL << Bit)) != 0;
+-        DeadXorNode = SrcNode;
+-        SrcNode = Match->RegNode;
+-        SrcOp = CurrentIR.GetOp<IR::IROp_Header>(SrcNode);
+-      }
++    Ref SrcNode = CurrentIR.GetNode(Prev->Args[0]);
++    if (!IsGPRNode(CurrentIR.GetOp<IR::IROp_Header>(SrcNode))) {
++      return;
+     }
+ 
+-    if (!IsGPRNode(SrcOp)) {
++    // SETF8/SETF16 sets V = bit(size) ^ bit(size - 1), NOT V = 0: never fold SLT/SGE.
++    if (Op->Cond == CondClass::MI || Op->Cond == CondClass::PL) {
++      const uint32_t SignBit = OpSizeAsBits(Prev->Size) - 1;
++      const CondClass BitCond = Op->Cond == CondClass::MI ? CondClass::TSTNZ : CondClass::TSTZ;
++      FoldToBitBranch(IREmit, CodeNode, Op, SrcNode, SignBit, BitCond);
++      RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+       return;
+     }
+ 
+-    const CondClass BitCond = ((Op->Cond == CondClass::UGE) ^ Invert) ? CondClass::TSTNZ : CondClass::TSTZ;
+-    FoldToBitBranch(IREmit, CodeNode, Op, SrcNode, Bit, BitCond);
+-    RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+-    if (DeadXorNode) {
+-      RemoveWithDeadConstArgs(IREmit, CurrentIR, DeadXorNode);
++    // SETF8/SETF16 leaves C untouched: only fold EQ/NEQ, never ULE/UGT.
++    if ((Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) && HasZeroUpperBits(CurrentIR, SrcNode, Prev->Size)) {
++      FoldToZeroBranch(IREmit, CodeNode, Op, SrcNode, OpSize::i32Bit, Op->Cond);
++      RemoveWithDeadConstArgs(IREmit, CurrentIR, PrevNode);
+     }
+     return;
+   }
+@@ -1058,8 +1121,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+       auto Op = ExitOp->CW<IR::IROp_CondJump>();
+       uint32_t FlagsOut = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+ 
+-      if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
+-        FoldBranch(IREmit, CurrentIR, Op, ExitNode);
++      if (Op->FromNZCV) {
++        FoldBranch(IREmit, CurrentIR, Op, ExitNode, FlagsOut);
+       }
+     }
+   }
+diff --git a/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+index 932d113..65c28ba 100644
+--- a/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
++++ b/FEXCore/unittests/APITests/FoldBranchAndVExtract.cpp
+@@ -170,7 +170,8 @@ struct BuiltBranchIR {
+ 
+ template<typename BuilderFn>
+ BuiltBranchIR BuildBranchIR(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass Cond, BuilderFn&& Builder,
+-                            bool SuccessorClobbersNZCV = true) {
++                            bool SuccessorClobbersNZCV = true,
++                            std::optional<FEXCore::IR::CondClass> SuccessorReadCond = std::nullopt) {
+   auto IRHeader = Emit->_IRHeader(Emit->Invalid(), kTestEntryRIP, 0, 1, 0, 0);
+   auto EntryBlock = Emit->CreateCodeNode(true, 0);
+   IRHeader.first->Blocks = Emit->WrapNode(EntryBlock);
+@@ -184,6 +185,11 @@ BuiltBranchIR BuildBranchIR(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass
+ 
+   auto EmitBranchTail = [&](FEXCore::IR::Ref TargetBlock, uint64_t OffsetVal) {
+     Emit->SetCurrentCodeBlock(TargetBlock);
++    if (SuccessorReadCond) {
++      auto Sel = Emit->_NZCVSelect01(*SuccessorReadCond);
++      auto Store = Emit->_StoreRegister(Sel, FEXCore::IR::OpSize::i64Bit);
++      Store.Node->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::GPRFixed, 2).Raw;
++    }
+     if (SuccessorClobbersNZCV) {
+       auto Val = Emit->_LoadRegister(2, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+       auto Sum = Emit->_AddWithFlags(FEXCore::IR::OpSize::i64Bit, Val, Emit->_InlineConstant(OffsetVal));
+@@ -206,8 +212,9 @@ BuiltBranchIR BuildBranchIR(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass
+ 
+ template<typename BuilderFn>
+ auto RunDFEAndValidate(FEXCore::IR::IREmitter* Emit, FEXCore::IR::CondClass Cond, BuilderFn&& Builder,
+-                       bool SuccessorClobbersNZCV = true) {
+-  auto Built = BuildBranchIR(Emit, Cond, std::forward<BuilderFn>(Builder), SuccessorClobbersNZCV);
++                       bool SuccessorClobbersNZCV = true,
++                       std::optional<FEXCore::IR::CondClass> SuccessorReadCond = std::nullopt) {
++  auto Built = BuildBranchIR(Emit, Cond, std::forward<BuilderFn>(Builder), SuccessorClobbersNZCV, SuccessorReadCond);
+   FEXCore::IR::CreateDeadFlagCalculationEliminination()->Run(Emit);
+   FEXCore::IR::Validation::CreateIRValidation()->Run(Emit);
+   VerifyUseCounts(Emit->ViewIR());
+@@ -509,6 +516,83 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
+     }
+   }
+ 
++  SECTION("RmifNZCV N/Z/V single-flag folds, multi-flag mask, and non-clobbered live-out flags") {
++    struct Case {
++      FEXCore::IR::CondClass Cond;
++      uint8_t FlagBit;
++      uint8_t Mask;
++      uint8_t Bit;
++      FEXCore::IR::CondClass ExpectedBitCond;
++    };
++    const std::array<Case, 7> Cases {{
++      {FEXCore::IR::CondClass::MI, 3, 1U << 3, 12, FEXCore::IR::CondClass::TSTNZ},
++      {FEXCore::IR::CondClass::PL, 3, 1U << 3, 12, FEXCore::IR::CondClass::TSTZ},
++      {FEXCore::IR::CondClass::EQ, 2, 1U << 2, 0, FEXCore::IR::CondClass::TSTNZ},
++      {FEXCore::IR::CondClass::NEQ, 2, 0xFU, 7, FEXCore::IR::CondClass::TSTZ},
++      {FEXCore::IR::CondClass::VS, 0, 1U << 0, 31, FEXCore::IR::CondClass::TSTNZ},
++      {FEXCore::IR::CondClass::VC, 0, 0xFU, 0, FEXCore::IR::CondClass::TSTZ},
++      {FEXCore::IR::CondClass::UGE, 1, 0xFU, 63, FEXCore::IR::CondClass::TSTNZ},
++    }};
++    for (const auto& C : Cases) {
++      IRBufferGuard Guard(Emit);
++      const uint8_t Rotate = static_cast<uint8_t>((64U + C.Bit - C.FlagBit) & 63U);
++      auto Built = RunDFEAndValidate(Emit, C.Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_RmifNZCV(Src, Rotate, C.Mask);
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == C.ExpectedBitCond);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == C.Bit);
++      CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_RMIFNZCV));
++    }
++
++    // RmifNZCV writing only C still folds when only Z is live-out across CondJump,
++    // and must NOT fold when C itself is live-out.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(
++        Emit, FEXCore::IR::CondClass::UGE,
++        [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++          Emit->_RmifNZCV(Src, 63, 1U << 1);
++        },
++        /*SuccessorClobbersNZCV=*/true, FEXCore::IR::CondClass::EQ);
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTNZ);
++    }
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(
++        Emit, FEXCore::IR::CondClass::UGE,
++        [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++          Emit->_RmifNZCV(Src, 63, 1U << 1);
++        },
++        /*SuccessorClobbersNZCV=*/true, FEXCore::IR::CondClass::ULT);
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++      CHECK(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_RMIFNZCV));
++    }
++
++    // Missing required flag in Rmif->Mask or multi-flag condition (UGT) must NOT fold.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_RmifNZCV(Src, 62, 1U << 1);
++      });
++      CHECK(Emit->ViewIR().GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::UGT, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_RmifNZCV(Src, 0, 0xFU);
++      });
++      CHECK(Emit->ViewIR().GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++  }
++
+   SECTION("FoldBranch skips StoreRegister and emits folded ARM64 branch in JIT") {
+     IRBufferGuard Guard(Emit);
+     auto Built = BuildBranchIR(Emit, FEXCore::IR::CondClass::NEQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
+@@ -869,6 +953,50 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
+       CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_AND));
+     }
+ 
++    // Regression guard: sub-32-bit OP_AND executes as 32-bit on AArch64;
++    // And(i8, Src, 0x101) + SubNZCV(i32, And, 0) tests bits {0, 8} and must NOT fold to tbz bit 0.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::NEQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        auto Masked = Emit->_And(FEXCore::IR::OpSize::i8Bit, Src, Emit->_InlineConstant(0x101));
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i32Bit, Masked, Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK(Jump->FromNZCV);
++      CHECK(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_AND));
++    }
++
++    // Whereas i8Bit SubNZCV(And(i8, Src, 0x101), 0) only observes bits [7:0] -> bit 0 is valid.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        auto Masked = Emit->_And(FEXCore::IR::OpSize::i8Bit, Src, Emit->_InlineConstant(0x101));
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i8Bit, Masked, Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTZ);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 0);
++    }
++
++    // And(i32, Src, 0x100000001) zero-extends bit[63:32], so SubNZCV(i64, And, 0) tests only bit 0.
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::NEQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        auto Masked = Emit->_And(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(0x100000001ULL));
++        Emit->_SubNZCV(FEXCore::IR::OpSize::i64Bit, Masked, Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTNZ);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 0);
++    }
++
+     // Negative guards for HasZeroUpperBits:
+     // 1) LoadMem i16Bit cannot prove 8-bit zero upper bits.
+     {
+@@ -946,6 +1074,117 @@ TEST_CASE_METHOD(FoldBranchTestFixture, "FoldBranch - TestNZ/TestZ and RmifNZCV"
+     CHECK_FALSE(BlockContainsOp(View, LoopBody, FEXCore::IR::OP_TESTNZ));
+     CHECK_FALSE(BlockContainsOp(View, LoopBody, FEXCore::IR::OP_TESTZ));
+   }
++
++  SECTION("AddNZCV zero folds (EQ/NEQ/MI/PL/SLT/SGE, commutative, single-bit And) and rejects UGT/ULE") {
++    for (auto Size : {FEXCore::IR::OpSize::i32Bit, FEXCore::IR::OpSize::i64Bit}) {
++      for (auto Cond : {FEXCore::IR::CondClass::EQ, FEXCore::IR::CondClass::NEQ}) {
++        IRBufferGuard Guard(Emit);
++        auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++          Emit->_AddNZCV(Size, Emit->_InlineConstant(0), Src);
++        });
++        auto View = Emit->ViewIR();
++        auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++        CHECK_FALSE(Jump->FromNZCV);
++        CHECK(Jump->Cond == Cond);
++        CHECK(Jump->CompareSize == Size);
++        CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++        CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_ADDNZCV));
++      }
++    }
++
++    // Single-bit And peel under AddNZCV(x, 0).
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        auto Masked = Emit->_And(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(1ULL << 5));
++        Emit->_AddNZCV(FEXCore::IR::OpSize::i32Bit, Masked, Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTZ);
++      CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 5);
++    }
++
++    // Sign-bit folds valid (V == 0 for x + 0).
++    for (auto Cond : {FEXCore::IR::CondClass::MI, FEXCore::IR::CondClass::SLT}) {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_AddNZCV(FEXCore::IR::OpSize::i16Bit, Src, Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::TSTNZ);
++      CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == 15);
++    }
++
++    // AddNZCV(x, 0) sets C = 0 (cmn x, #0), so UGT/ULE are NOT Z == 0/1 and MUST NOT fold.
++    for (auto Cond : {FEXCore::IR::CondClass::UGT, FEXCore::IR::CondClass::ULE}) {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_AddNZCV(FEXCore::IR::OpSize::i64Bit, Src, Emit->_InlineConstant(0));
++      });
++      auto View = Emit->ViewIR();
++      CHECK(View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++      CHECK(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_ADDNZCV));
++    }
++  }
++
++  SECTION("SetSmallNZV folds MI/PL and EQ/NEQ with HasZeroUpperBits, and rejects SLT/SGE/ULE/UGT") {
++    for (auto [Size, SignBit] : {std::pair {FEXCore::IR::OpSize::i8Bit, 7U}, std::pair {FEXCore::IR::OpSize::i16Bit, 15U}}) {
++      for (auto [Cond, Expected] : {
++             std::pair {FEXCore::IR::CondClass::MI, FEXCore::IR::CondClass::TSTNZ},
++             std::pair {FEXCore::IR::CondClass::PL, FEXCore::IR::CondClass::TSTZ},
++           }) {
++        IRBufferGuard Guard(Emit);
++        auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++          Emit->_SetSmallNZV(Size, Src);
++        });
++        auto View = Emit->ViewIR();
++        auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++        CHECK_FALSE(Jump->FromNZCV);
++        CHECK(Jump->Cond == Expected);
++        CHECK(View.GetNode(Jump->Cmp1) == Built.Src);
++        CHECK(View.GetOp<FEXCore::IR::IROp_InlineConstant>(Jump->Cmp2)->Constant == SignBit);
++        CHECK_FALSE(BlockContainsOp(View, Built.EntryBlock, FEXCore::IR::OP_SETSMALLNZV));
++      }
++    }
++
++    // EQ/NEQ with HasZeroUpperBits folds to 32-bit cbz/cbnz.
++    {
++      IRBufferGuard Guard(Emit);
++      FEXCore::IR::Ref ZExtVal {};
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        ZExtVal = Emit->_And(FEXCore::IR::OpSize::i32Bit, Src, Emit->_InlineConstant(0xFF));
++        Emit->_SetSmallNZV(FEXCore::IR::OpSize::i8Bit, ZExtVal);
++      });
++      auto View = Emit->ViewIR();
++      auto* Jump = View.GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode);
++      CHECK_FALSE(Jump->FromNZCV);
++      CHECK(Jump->Cond == FEXCore::IR::CondClass::EQ);
++      CHECK(Jump->CompareSize == FEXCore::IR::OpSize::i32Bit);
++      CHECK(View.GetNode(Jump->Cmp1) == ZExtVal);
++    }
++
++    // Negative guards: EQ without HasZeroUpperBits, and SLT/SGE/ULE/UGT (V may be non-zero, C untouched).
++    {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, FEXCore::IR::CondClass::EQ, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_SetSmallNZV(FEXCore::IR::OpSize::i8Bit, Src);
++      });
++      CHECK(Emit->ViewIR().GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++    }
++    for (auto Cond : {FEXCore::IR::CondClass::SLT, FEXCore::IR::CondClass::SGE, FEXCore::IR::CondClass::ULE, FEXCore::IR::CondClass::UGT}) {
++      IRBufferGuard Guard(Emit);
++      auto Built = RunDFEAndValidate(Emit, Cond, [&](FEXCore::IR::Ref, FEXCore::IR::Ref Src) {
++        Emit->_SetSmallNZV(FEXCore::IR::OpSize::i8Bit, Src);
++      });
++      CHECK(Emit->ViewIR().GetOp<FEXCore::IR::IROp_CondJump>(Built.CondJumpNode)->FromNZCV);
++      CHECK(BlockContainsOp(Emit->ViewIR(), Built.EntryBlock, FEXCore::IR::OP_SETSMALLNZV));
++    }
++  }
+ }
+ 
+ TEST_CASE_METHOD(FoldBranchTestFixture, "VExtractToGPR - SVE256 upper lanes extract from VTMP1") {

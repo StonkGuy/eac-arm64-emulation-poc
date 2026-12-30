@@ -1,0 +1,962 @@
+From 4ae6bff286fb0b0c26b93e90a031b60cb0ce3b3c Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:06:45 +0100
+Subject: [PATCH] Dispatcher: add preserve_all fast L3 lookup path in NoBlock
+
+Convert LookupCache::UpdateDynamicL1Stats to overflow-safe __uint128_t
+integer arithmetic, isolate cold/contention paths with preserve_all so
+Clang avoids prologue/epilogue NEON spills, and add
+ContextImpl::LookupExistingBlockFast under preserve_all ABI.
+
+In Dispatcher::NoBlock under SupportsPreserveAllABI && !SupportsSVE256,
+spill only preserve_all-clobbered SRA GPRs, callret_sp, and NZCV around
+LookupExistingBlockFast, restore them on L3 hit (plus SVE predicates if
+enabled), and defer full FPR/FPCR/PF/AF and remaining GPR spills to the
+miss path before CompileBlock. Spill live SRA from ucontext if a
+deferred async signal faults at the fast-hit InterruptFaultPage check.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ FEXCore/Source/Interface/Context/Context.h    |   1 +
+ .../Core/ArchHelpers/Arm64Emitter.cpp         |  25 +++-
+ .../Interface/Core/ArchHelpers/Arm64Emitter.h |  10 ++
+ FEXCore/Source/Interface/Core/CPUBackend.cpp  |   2 +-
+ FEXCore/Source/Interface/Core/CPUBackend.h    |  12 +-
+ FEXCore/Source/Interface/Core/Core.cpp        |  19 +++
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 135 ++++++++++++++++--
+ .../Interface/Core/Dispatcher/Dispatcher.h    |   1 +
+ FEXCore/Source/Interface/Core/LookupCache.h   | 113 +++++++++------
+ .../include/FEXCore/Core/SignalDelegator.h    |   3 +
+ FEXCore/include/FEXCore/Utils/CompilerDefs.h  |  10 ++
+ .../FEXCore/Utils/WritePriorityMutex.h        | 122 +++++++++-------
+ FEXCore/unittests/APITests/LookupCache.cpp    |  77 ++++++++++
+ .../APITests/SyncCodeBufferUpdate.cpp         |  23 +++
+ .../LinuxSyscalls/SignalDelegator.cpp         |   6 +
+ 15 files changed, 447 insertions(+), 112 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index aa39b26..3472c65 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -432,6 +432,7 @@ public:
+   };
+   [[nodiscard]]
+   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
++  FEXCORE_PRESERVE_ALL_ATTR uintptr_t LookupExistingBlockFast(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
+   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+ 
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 12b8144..731933d 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -636,7 +636,7 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
+ 
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (Options.SetAFP && EmitterCTX->HostFeatures.SupportsAFP) {
+     // Enable AFP features when filling JIT state.
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+@@ -680,7 +680,7 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
+ 
+ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (Options.FPCR && EmitterCTX->HostFeatures.SupportsAFP) {
+     // Disable AFP features when spilling registers.
+     //
+     // Disable FPCR.NEP and FPCR.AH and FPCR.FIZ
+@@ -714,7 +714,9 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
+   unsigned PFAFSpillMask = Options.GPRSpillMask & PFAFMask;
+   Options.GPRSpillMask &= ~PFAFSpillMask;
+ 
+-  str(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
++  if (Options.CallRetSP) {
++    str(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
++  }
+ 
+   for (size_t i = 0; i < StaticRegisters.size(); i += 2) {
+     auto Reg1 = StaticRegisters[i];
+@@ -729,7 +731,7 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
+   }
+ 
+   // Now handle PF/AF
+-  if (Options.NZCV && PFAFSpillMask) {
++  if (Options.PFAF.value_or(Options.NZCV) && PFAFSpillMask) {
+     auto PFOffset = offsetof(FEXCore::Core::CpuStateFrame, State.pf_raw);
+     auto AFOffset = offsetof(FEXCore::Core::CpuStateFrame, State.af_raw);
+     LOGMAN_THROW_A_FMT(PFAFSpillMask == PFAFMask, "PF/AF not spilled together");
+@@ -811,7 +813,9 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+   ldr(STATE, TmpReg, CPU_AREA_EMULATOR_DATA_OFFSET);
+ #endif
+ 
+-  ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
++  if (Options.CallRetSP) {
++    ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
++  }
+ 
+   if (Options.NZCV) {
+     // Regardless of what GPRs/FPRs we're filling, we need to fill NZCV since it
+@@ -823,7 +827,12 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+     msr(ARMEmitter::SystemRegister::NZCV, TmpReg);
+   }
+ 
+-  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs});
++  FillSpecialRegs(TmpReg, TmpReg2,
++                  {
++                    .SetFIZ = Options.FPCR,
++                    .SetPredRegs = Options.PredRegs.value_or(Options.FPRs),
++                    .SetAFP = Options.FPCR,
++                  });
+ 
+   if (Options.FPRs) {
+     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
+@@ -1121,6 +1130,10 @@ void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
+   PopGeneralRegisters(DynamicGPRs);
+ }
+ 
++uint32_t Arm64Emitter::GetPreserveAllSRAMask() const {
++  return EmitterCTX->Config.Is64BitMode() ? x64::PreserveAll_SRAMask : x32::PreserveAll_SRAMask;
++}
++
+ void Arm64Emitter::Align16B() {
+   uint64_t CurrentOffset = GetCursorAddress<uint64_t>();
+   LOGMAN_THROW_A_FMT((CurrentOffset & 3) == 0, "Can't Align16B code that isn't 4-byte aligned!");
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 5ad6e7b..9ddede8 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -142,6 +142,9 @@ protected:
+     // with certain canned values that accelerate some operations. Will (obviously)
+     // not load predicates, even if set to true, on host systems that do not support SVE.
+     bool SetPredRegs {};
++
++    // Whether or not FillSpecialRegs should enable FEAT_AFP bits (NEP/AH) in FPCR.
++    bool SetAFP {true};
+   };
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
+ 
+@@ -154,6 +157,9 @@ protected:
+     uint32_t FPRSpillMask {~0U};
+     bool FPRs {true};
+     bool NZCV {true};
++    bool FPCR {true};
++    bool CallRetSP {true};
++    std::optional<bool> PFAF {std::nullopt};
+   };
+ 
+   struct FillStaticRegOptions final {
+@@ -163,6 +169,9 @@ protected:
+     uint32_t FPRFillMask {~0U};
+     bool FPRs {true};
+     bool NZCV {true};
++    bool FPCR {true};
++    bool CallRetSP {true};
++    std::optional<bool> PredRegs {std::nullopt};
+   };
+ 
+   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
+@@ -212,6 +221,7 @@ protected:
+   // - Low 128-bits of v8-v31
+   size_t SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs = true);
+   void FillForPreserveAllABICall(bool FPRs = true);
++  uint32_t GetPreserveAllSRAMask() const;
+ 
+   size_t SpillForABICall(bool SupportsPreserveAllABI, ARMEmitter::Register TmpReg, bool FPRs = true) {
+     if (SupportsPreserveAllABI) {
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index cd00711..ec8cb06 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -345,7 +345,7 @@ namespace CPU {
+     return nullptr;
+   }
+ 
+-  bool CPUBackend::SyncCodeBufferUpdate() {
++  FEXCORE_PRESERVE_ALL_ATTR bool CPUBackend::SyncCodeBufferUpdateSlow() {
+     if (auto Prev = CheckCodeBufferUpdate()) {
+       if (ThreadState->CallRetStackBase) {
+         Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index c3a1198..e88a13f 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -138,9 +138,18 @@ namespace CPU {
+     [[nodiscard]]
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+ 
++    bool HasCodeBufferUpdate() const {
++      return SharedCodeBuffers.GetGeneration() != CurrentCodeBufferGeneration || CurrentCodeBuffer == nullptr;
++    }
++
+     // Brings CurrentCodeBuffer, CallRetStack, and the thread's LookupCache up to date with SharedCodeBuffers.
+     // Returns true if the thread migrated to a newer CodeBuffer.
+-    bool SyncCodeBufferUpdate();
++    bool SyncCodeBufferUpdate() {
++      if (!HasCodeBufferUpdate()) [[likely]] {
++        return false;
++      }
++      return SyncCodeBufferUpdateSlow();
++    }
+ 
+   protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+@@ -164,6 +173,7 @@ namespace CPU {
+     SharedCodeBufferManager& SharedCodeBuffers;
+ 
+   private:
++    FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) bool SyncCodeBufferUpdateSlow();
+     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
+   };
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9c5fbdc..7325082 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -869,6 +869,25 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
++FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
++  if constexpr (BLOCK_DEBUGGING) {
++    if (BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
++      return 0;
++    }
++  }
++
++  auto Thread = Frame->Thread;
++
++  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets looked up or compiled.
++  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
++
++  // Sync to the latest shared CodeBuffer before L3 lookup so idle threads do not pin superseded buffers.
++  Thread->CPUBackend->SyncCodeBufferUpdate();
++
++  // Pure-integer L1/L2/L3 lookup (Dispatcher checks L1/L2 before falling through here).
++  return Thread->LookupCache->FindBlock(Thread, GuestRIP);
++}
++
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 5637b8c..e9fd8f6 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -72,6 +72,13 @@ void Dispatcher::EmitDispatcher() {
+   ARMEmitter::ForwardLabel l_Sleep;
+   ARMEmitter::ForwardLabel l_CompileBlock;
+   ARMEmitter::ForwardLabel l_CompileSingleStep;
++#if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
++  ARMEmitter::ForwardLabel l_LookupExistingBlockFast;
++  const bool UseFastL3Lookup =
++    !FEXCore::Context::BLOCK_DEBUGGING && CTX->HostFeatures.SupportsPreserveAllABI && !CTX->HostFeatures.SupportsSVE256();
++#else
++  constexpr bool UseFastL3Lookup = false;
++#endif
+ 
+   // Push all the register we need to save
+   PushCalleeSavedRegisters();
+@@ -250,7 +257,7 @@ void Dispatcher::EmitDispatcher() {
+   }
+ 
+   // Clobbers TMP1/2
+-  auto EmitSignalGuardedRegion = [&](auto Body) {
++  auto EmitSignalGuardEnter = [&]() {
+ #ifndef _WIN32
+     ldr(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
+     add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
+@@ -262,20 +269,23 @@ void Dispatcher::EmitDispatcher() {
+     LoadConstant(ARMEmitter::Size::i32Bit, TMP1, 1);
+     strb(TMP1.W(), TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
+ #endif
++  };
+ 
+-    Body();
+-
++  // Clobbers TMP2 (and Q0 if InterruptPageOffset > 32760)
++  auto EmitSignalGuardExit = [&]() -> uint64_t {
+ #ifdef ARCHITECTURE_arm64ec
+     ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+     strb(ARMEmitter::WReg::zr, TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
+ #endif
+ 
++    uint64_t FaultPC {};
+ #ifndef _WIN32
+     ldr(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
+     sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
+     str(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
+ 
+     // Trigger segfault if any deferred signals are pending
++    FaultPC = GetCursorAddress<uint64_t>();
+     constexpr size_t InterruptPageOffset =
+       offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+     if constexpr (InterruptPageOffset <= 32760) {
+@@ -286,6 +296,14 @@ void Dispatcher::EmitDispatcher() {
+       str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
+     }
+ #endif
++    return FaultPC;
++  };
++
++  // Clobbers TMP1/2
++  auto EmitSignalGuardedRegion = [&](auto Body) {
++    EmitSignalGuardEnter();
++    Body();
++    (void)EmitSignalGuardExit();
+   };
+ 
+   {
+@@ -317,13 +335,73 @@ void Dispatcher::EmitDispatcher() {
+   {
+     (void)Bind(&NoBlock);
+ 
+-    EmitSignalGuardedRegion([&]() {
+-      SpillStaticRegs(TMP1);
++#if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
++    if (UseFastL3Lookup) {
++      ARMEmitter::ForwardLabel l_Miss;
++      ARMEmitter::ForwardLabel l_Done;
++
++      const uint32_t PreserveSRAMask = GetPreserveAllSRAMask();
++
++      EmitSignalGuardEnter();
++
++      // Spill only preserve_all-clobbered SRA GPRs, callret_sp, and NZCV.
++      // Preserved GPRs (x9-x15, x19, x29, PF, AF), static FPRs (v16-v31), and FPCR remain untouched.
++      SpillStaticRegs(TMP1, {
++                              .GPRSpillMask = PreserveSRAMask,
++                              .FPRs = false,
++                              .NZCV = true,
++                              .FPCR = false,
++                            });
+ 
+       if (!TMP_ABIARGS) {
+         mov(ARMEmitter::XReg::x2, RipReg);
+       }
+ 
++      ldr(ARMEmitter::XReg::x0, &l_CTX);
++      mov(ARMEmitter::XReg::x1, STATE);
++      // x2 contains guest RIP
++      ldr(ARMEmitter::XReg::x4, &l_LookupExistingBlockFast);
++
++      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
++      } else {
++        blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
++      }
++
++      (void)cbz(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::x0, &l_Miss);
++
++      // Fast L3 hit: Result is in x0 (TMP1). Restore only PreserveAll GPRs + NZCV (and SVE predicates if enabled).
++      if (!TMP_ABIARGS) {
++        mov(TMP1, ARMEmitter::XReg::x0);
++      }
++
++      FillStaticRegs({
++        .GPRFillMask = PreserveSRAMask,
++        .FPRFillMask = 0,
++        .FPRs = false,
++        .NZCV = true,
++        .FPCR = false,
++        .CallRetSP = false,
++        .PredRegs = true,
++      });
++
++      (void)Bind(&l_Done);
++      FastLookupInterruptFaultAddress = EmitSignalGuardExit();
++      br(TMP1);
++
++      (void)Bind(&l_Miss);
++      // Fast L3 miss: Spill remaining GPRs, PF/AF, FPRs, and disable AFP bits in FPCR before CompileBlock.
++      // PreserveAll GPRs, callret_sp, and NZCV were already spilled above (and clobbered by the lookup call).
++      SpillStaticRegs(TMP1, {
++                              .GPRSpillMask = ~PreserveSRAMask,
++                              .FPRs = true,
++                              .NZCV = false,
++                              .FPCR = true,
++                              .CallRetSP = false,
++                              .PFAF = true,
++                            });
++
++      ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, State.rip));
+       ldr(ARMEmitter::XReg::x0, &l_CTX);
+       mov(ARMEmitter::XReg::x1, STATE);
+       // x2 contains guest RIP
+@@ -342,10 +420,40 @@ void Dispatcher::EmitDispatcher() {
+       }
+ 
+       FillStaticRegs();
+-    });
+-
+-    // Jump to the compiled block
+-    br(TMP1);
++      (void)b(&l_Done);
++    } else
++#endif
++    {
++      EmitSignalGuardedRegion([&]() {
++        SpillStaticRegs(TMP1);
++
++        if (!TMP_ABIARGS) {
++          mov(ARMEmitter::XReg::x2, RipReg);
++        }
++
++        ldr(ARMEmitter::XReg::x0, &l_CTX);
++        mov(ARMEmitter::XReg::x1, STATE);
++        // x2 contains guest RIP
++        mov(ARMEmitter::XReg::x3, 0);
++        ldr(ARMEmitter::XReg::x4, &l_CompileBlock);
++
++        if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++          GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r4);
++        } else {
++          blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP, MaxInst }
++        }
++
++        // Result is now in x0
++        if (!TMP_ABIARGS) {
++          mov(TMP1, ARMEmitter::XReg::x0);
++        }
++
++        FillStaticRegs();
++      });
++
++      // Jump to the compiled block
++      br(TMP1);
++    }
+   }
+ 
+   {
+@@ -659,6 +767,13 @@ void Dispatcher::EmitDispatcher() {
+ 
+   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileSingleStep(&FEXCore::Context::ContextImpl::CompileSingleStep);
+   dc64(PMFCompileSingleStep.GetConvertedPointer());
++#if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
++  if (UseFastL3Lookup) {
++    (void)Bind(&l_LookupExistingBlockFast);
++    FEXCore::Utils::MemberFunctionToPointerCast PMFLookupExistingBlockFast(&FEXCore::Context::ContextImpl::LookupExistingBlockFast);
++    dc64(PMFLookupExistingBlockFast.GetConvertedPointer());
++  }
++#endif
+ 
+   Start = reinterpret_cast<uint64_t>(DispatchPtr);
+   End = GetCursorAddress<uint64_t>();
+@@ -2744,6 +2859,8 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
+     .ThreadStopHandlerAddressSpillSRA = ThreadStopHandlerAddressSpillSRA,
+     .ThreadStopHandlerAddress = ThreadStopHandlerAddress,
+ 
++    .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
++
+     // SRA information.
+     .SRAGPRCount = GPRCount,
+     .SRAFPRCount = FPRCount,
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 6f460fc..e98cc20 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -90,6 +90,7 @@ private:
+   uint64_t GuestSignal_SIGTRAP {};
+   uint64_t GuestSignal_SIGSEGV {};
+   uint64_t GuestSignal_SynchronousFault {};
++  uint64_t FastLookupInterruptFaultAddress {};
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index e54ed23..3444232 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include "Interface/Context/Context.h"
++#include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/SHMStats.h>
+ #include <FEXCore/Utils/WritePriorityMutex.h>
+@@ -277,52 +278,11 @@ public:
+   void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+     // If host pointer was found in L2 or L3, then add it to the counter.
+     // Keeping track not L1 misses, but specifically L2/L3 hits.
+-    if ((++L2L3CacheHits & 0x3FF) != 0) {
++    if ((++L2L3CacheHits & 0x3FF) != 0) [[likely]] {
+       return;
+     }
+ 
+-    const auto CurrentTime = std::chrono::steady_clock::now();
+-    const auto Period = CurrentTime - LastPeriod;
+-    if (Period >= SamplePeriod) {
+-      // If larger than the sample period then check if we need to increase L1 cache size.
+-      const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
+-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
+-
+-      if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+-        if (CurrentL1Entries < MAX_L1_ENTRIES) {
+-          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+-          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+-
+-          CurrentL1Entries <<= 1;
+-          L1PointerMask = CurrentL1Entries - 1;
+-
+-          // Update the thread's L1 pointer mask to increase how much cache it uses.
+-          // Since we're in C-code, this is safe to update here.
+-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+-
+-          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
+-          AddL1Entry(GuestAddress, HostCode);
+-        }
+-      } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
+-        if (CurrentL1Entries > MIN_L1_ENTRIES) {
+-          CurrentL1Entries >>= 1;
+-          L1PointerMask = CurrentL1Entries - 1;
+-
+-          // Madvise the entries that we are dropping. Gives the memory back to the OS.
+-          LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+-          size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
+-          FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+-
+-          // Update the thread's L1 pointer mask to increase how much cache it uses.
+-          // Since we're in C-code, this is safe to update here.
+-          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+-        }
+-      }
+-
+-      // Update Last period to start again.
+-      LastPeriod = CurrentTime;
+-      L2L3CacheHits = 0;
+-    }
++    UpdateDynamicL1StatsSlow(Thread, GuestAddress, HostCode);
+   }
+ 
+   GuestToHostMap* Shared = nullptr;
+@@ -456,6 +416,62 @@ public:
+   }
+ 
+ private:
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  UpdateDynamicL1StatsSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
++    const auto CurrentTime = std::chrono::steady_clock::now();
++    const auto Period = CurrentTime - LastPeriod;
++    if (Period >= SamplePeriod) {
++      // If larger than the sample period then check if we need to increase L1 cache size.
++      const uint64_t PeriodMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count());
++      const __uint128_t ScaledHits = static_cast<__uint128_t>(L2L3CacheHits) * 1000U;
++
++      if (ScaledHits >= static_cast<__uint128_t>(DynamicL1CacheIncreaseCountHeuristic()) * PeriodMs) {
++        if (CurrentL1Entries < MAX_L1_ENTRIES) {
++          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
++          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
++
++          CurrentL1Entries <<= 1;
++          L1PointerMask = CurrentL1Entries - 1;
++
++          // Update the thread's L1 pointer mask to increase how much cache it uses.
++          // Since we're in C-code, this is safe to update here.
++          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
++
++          // If L1 was just shrunk, then we just removed our cached entry. Add it back.
++          AddL1Entry(GuestAddress, HostCode);
++        }
++      } else if (ScaledHits < static_cast<__uint128_t>(DynamicL1CacheDecreaseCountHeuristic()) * PeriodMs) {
++        if (CurrentL1Entries > MIN_L1_ENTRIES) {
++          CurrentL1Entries >>= 1;
++          L1PointerMask = CurrentL1Entries - 1;
++
++          // Madvise the entries that we are dropping. Gives the memory back to the OS.
++          LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
++          size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
++          FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
++
++          // Update the thread's L1 pointer mask to increase how much cache it uses.
++          // Since we're in C-code, this is safe to update here.
++          Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
++        }
++      }
++
++      // Update Last period to start again.
++      LastPeriod = CurrentTime;
++      L2L3CacheHits = 0;
++    }
++  }
++
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void InsertCachedCodePageSlow(uint64_t Page, uint64_t Address) {
++    CachedCodePages[Page].insert(Address);
++  }
++
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void
++  ClearL2CacheAndRetry(uint64_t FullAddress, const GuestToHostMap::BlockEntry& Entry, const LookupCacheBaseLockToken& lk) {
++    ClearL2Cache(lk);
++    CacheBlockMapping(FullAddress, Entry, false, lk);
++  }
++
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+     L1Entry.GuestCode = GuestAddress;
+@@ -464,7 +480,11 @@ private:
+ 
+   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+     for (const auto& CodePage : Entry.CodePages) {
+-      CachedCodePages[CodePage >> 12].insert(Address);
++      const uint64_t Page = CodePage >> 12;
++      auto PageIt = CachedCodePages.find(Page);
++      if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) [[unlikely]] {
++        InsertCachedCodePageSlow(Page, Address);
++      }
+     }
+ 
+     // Do L1
+@@ -484,10 +504,9 @@ private:
+         // We don't have a page pointer for this address
+         // Allocate one now if we can
+         uintptr_t NewPageBacking = AllocateBackingForPage();
+-        if (!NewPageBacking) {
++        if (!NewPageBacking) [[unlikely]] {
+           // Couldn't allocate, clear L2 and retry
+-          ClearL2Cache(lk);
+-          CacheBlockMapping(FullAddress, Entry, false, lk);
++          ClearL2CacheAndRetry(FullAddress, Entry, lk);
+           return;
+         }
+         Pointers[Address] = NewPageBacking;
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index 4386f0c..f2dab16 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -46,6 +46,9 @@ struct SignalDelegatorConfig {
+   uint64_t ThreadStopHandlerAddressSpillSRA;
+   uint64_t ThreadStopHandlerAddress {};
+ 
++  // InterruptFaultPage store PC on Dispatcher's fast L3 lookup path, where non-clobbered SRA registers remain live.
++  uint64_t FastLookupInterruptFaultAddress {};
++
+   // SRA information.
+   uint16_t SRAGPRCount;
+   uint16_t SRAFPRCount;
+diff --git a/FEXCore/include/FEXCore/Utils/CompilerDefs.h b/FEXCore/include/FEXCore/Utils/CompilerDefs.h
+index 08540f2..4e5fe7e 100644
+--- a/FEXCore/include/FEXCore/Utils/CompilerDefs.h
++++ b/FEXCore/include/FEXCore/Utils/CompilerDefs.h
+@@ -28,6 +28,16 @@
+ // then program behavior is undefined.
+ #define FEX_UNREACHABLE __builtin_unreachable()
+ 
++#ifndef FEXCORE_PRESERVE_ALL_ATTR
++#ifdef FEX_PRESERVE_ALL_ATTR
++#define FEXCORE_PRESERVE_ALL_ATTR FEX_PRESERVE_ALL_ATTR
++#define FEXCORE_HAS_PRESERVE_ALL_ATTR FEX_HAS_PRESERVE_ALL_ATTR
++#else
++#define FEXCORE_PRESERVE_ALL_ATTR
++#define FEXCORE_HAS_PRESERVE_ALL_ATTR 0
++#endif
++#endif
++
+ // Like offsetof but for array members with a dynamic element index
+ #define ARRAY_OFFSETOF(Type, ArrayMember, Index) (offsetof(Type, ArrayMember) + sizeof(Type::ArrayMember[0]) * (Index))
+ 
+diff --git a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+index bf1bd2b..f97089b 100644
+--- a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
++++ b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+@@ -16,6 +16,7 @@
+ #endif
+ #endif
+ 
++#include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/LogManager.h>
+ 
+ #include <FEXCore/Utils/SpinWaitLock.h>
+@@ -124,52 +125,11 @@ public:
+ 
+   void lock_shared() {
+     // Try an uncontended lock first.
+-    if (try_lock_shared()) {
++    if (try_lock_shared()) [[likely]] {
+       return;
+     }
+ 
+-    // Try a quick WFE read-lock.
+-    if (Attempt_WFE_ReadLock()) {
+-      return;
+-    }
+-
+-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+-
+-    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+-    uint32_t Desired {};
+-
+-    while (true) {
+-      bool Sleep = false;
+-      do {
+-        if ((Expected & WRITE_OWNED_BIT) == 0 && (Expected & WRITE_WAITER_COUNT_MASK) == 0) {
+-          // If no write-owner and no write-waiting, try and acquire.
+-
+-          Desired = Expected + READ_OWNER_INCREMENT;
+-          LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
+-          Sleep = false;
+-        } else {
+-          // Waiting for lock to become available. Add to waiters.
+-          Desired = Expected | READ_WAITER_BIT;
+-          Sleep = true;
+-        }
+-      } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
+-
+-      if (!Sleep) {
+-        // Acquired early.
+-        LOGMAN_THROW_A_FMT((Desired & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Somehow read-locked and got a write lock!");
+-        return;
+-      }
+-
+-      // Only one path to get here.
+-      // Desired[31][29:16] != 0 (Either writer-owned, or writer-waiting)
+-      // Desired[30][15:0]  == READ_WAIT_BIT and number of read-owners (draining to zero as write-side is set)
+-      // - Linux waits for full 32-bit futex.
+-      // - Win32 waits for upper 16-bits to not match (Either zero writer owned, writer-wait is draining, and `READ_WAITER_BIT` changed).
+-      // Can get some spurious wake-ups which will `or` the `READ_WAITER_BIT` again, which does nothing.
+-      FutexWaitForReadAvailable(Desired);
+-
+-      Expected = AtomicFutex.load(std::memory_order_relaxed);
+-    }
++    lock_shared_slow();
+   }
+ 
+   void unlock() {
+@@ -210,8 +170,9 @@ public:
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+     do {
+-      LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Trying to read-unlock something write-locked!");
+-      LOGMAN_THROW_A_FMT((Expected & READ_OWNER_COUNT_MASK) != 0, "Trying to read-unlock something not read-locked!");
++      if ((Expected & WRITE_OWNED_BIT) == WRITE_OWNED_BIT || (Expected & READ_OWNER_COUNT_MASK) == 0) [[unlikely]] {
++        ReportInvalidReadUnlock(Expected);
++      }
+ 
+       // Decrement the shared counter.
+       Desired = Expected - READ_OWNER_INCREMENT;
+@@ -226,8 +187,8 @@ public:
+     //   - Writer would wake and immediately sleep again if we woke on every unlock_shared.
+     // - If there are waiters and this is the final unlock_shared, then wake a /single/ writer.
+     // - We ignore any reader-waiters here as they must wait their turn for writers that are waiting.
+-    if ((Desired & WRITE_WAITER_COUNT_MASK) && (Desired & READ_OWNER_COUNT_MASK) == 0) {
+-      FutexWakeWriter();
++    if ((Desired & WRITE_WAITER_COUNT_MASK) && (Desired & READ_OWNER_COUNT_MASK) == 0) [[unlikely]] {
++      unlock_shared_wake();
+     }
+   }
+ 
+@@ -255,7 +216,11 @@ public:
+ 
+     // Try to add reader.
+     uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+-    LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
++#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
++    if ((Desired & READ_OWNER_COUNT_MASK) == 0) [[unlikely]] {
++      ReportReadOwnerOverflow();
++    }
++#endif
+ 
+     // Uncontended mutex check
+     return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
+@@ -270,6 +235,67 @@ public:
+ #endif
+ 
+ private:
++  // Cold shared-lock paths isolated with preserve_all + noinline so preserve_all callers
++  // (e.g. LookupExistingBlockFast) avoid prologue/epilogue FPR/GPR spills on the uncontended path.
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void lock_shared_slow() {
++    // Try a quick WFE read-lock.
++    if (Attempt_WFE_ReadLock()) {
++      return;
++    }
++
++    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
++
++    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
++    uint32_t Desired {};
++
++    while (true) {
++      bool Sleep = false;
++      do {
++        if ((Expected & WRITE_OWNED_BIT) == 0 && (Expected & WRITE_WAITER_COUNT_MASK) == 0) {
++          // If no write-owner and no write-waiting, try and acquire.
++
++          Desired = Expected + READ_OWNER_INCREMENT;
++          LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
++          Sleep = false;
++        } else {
++          // Waiting for lock to become available. Add to waiters.
++          Desired = Expected | READ_WAITER_BIT;
++          Sleep = true;
++        }
++      } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
++
++      if (!Sleep) {
++        // Acquired early.
++        LOGMAN_THROW_A_FMT((Desired & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Somehow read-locked and got a write lock!");
++        return;
++      }
++
++      // Only one path to get here.
++      // Desired[31][29:16] != 0 (Either writer-owned, or writer-waiting)
++      // Desired[30][15:0]  == READ_WAIT_BIT and number of read-owners (draining to zero as write-side is set)
++      // - Linux waits for full 32-bit futex.
++      // - Win32 waits for upper 16-bits to not match (Either zero writer owned, writer-wait is draining, and `READ_WAITER_BIT` changed).
++      // Can get some spurious wake-ups which will `or` the `READ_WAITER_BIT` again, which does nothing.
++      FutexWaitForReadAvailable(Desired);
++
++      Expected = AtomicFutex.load(std::memory_order_relaxed);
++    }
++  }
++
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void unlock_shared_wake() {
++    FutexWakeWriter();
++  }
++
++#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportReadOwnerOverflow() {
++    LOGMAN_THROW_A_FMT(false, "Overflow in read-owners!");
++  }
++
++  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportInvalidReadUnlock(uint32_t Expected) {
++    LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Trying to read-unlock something write-locked!");
++    LOGMAN_THROW_A_FMT((Expected & READ_OWNER_COUNT_MASK) != 0, "Trying to read-unlock something not read-locked!");
++  }
++#endif
+ 
+ #if !defined(_WIN32)
+   void FutexWaitForWriteAvailable(uint32_t Expected) {
+diff --git a/FEXCore/unittests/APITests/LookupCache.cpp b/FEXCore/unittests/APITests/LookupCache.cpp
+index d598c52..5626c3f 100644
+--- a/FEXCore/unittests/APITests/LookupCache.cpp
++++ b/FEXCore/unittests/APITests/LookupCache.cpp
+@@ -225,3 +225,80 @@ TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - UpdateDynamicL1Stats 1/1
+   }
+   CHECK(Cache()->GetScaledL1PointerMask() == DoubledScaledMask);
+ }
++
++TEST_CASE_METHOD(LookupCacheTestFixture, "LookupCache - LookupExistingBlockFast L3 hit, conflict re-hit, and miss") {
++  auto* CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
++  constexpr uint64_t GuestAddr = 0x90010ULL;
++  constexpr uintptr_t HostAddr = 0xFACE0000ULL;
++  const std::array<uint64_t, 1> Pages {0x90000ULL};
++
++  // Uncached block misses cleanly and leaves DeferredSignalRefCount balanced.
++  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
++  CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
++
++  // Populate only Shared L3 (bypassing thread-local L1/L2).
++  {
++    auto lk = Cache()->Shared->AcquireWriteLock();
++    Cache()->Shared->AddBlockMapping(GuestAddr, Pages, reinterpret_cast<void*>(HostAddr), lk);
++  }
++  REQUIRE_FALSE(HasL1Entry(GuestAddr));
++
++  // First L3 lookup populates L1/L2 and CachedCodePages.
++  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
++  CHECK(HasL1Entry(GuestAddr, HostAddr));
++  CHECK(HasL2Entry(GuestAddr, HostAddr));
++  CHECK(Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
++
++  // Evict from L1 with a colliding entry (keeping CachedCodePages populated), then re-hit via L3.
++  const uint64_t CollidingAddr = GuestAddr ^ (1ULL << 20);
++  const std::array<uint64_t, 1> CollidingPages {CollidingAddr & ~0xFFFULL};
++  Cache()->AddBlockMapping(Thread, CollidingAddr, CollidingPages, reinterpret_cast<void*>(0xBEEF0000ULL));
++  REQUIRE_FALSE(HasL1Entry(GuestAddr, HostAddr));
++
++  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == HostAddr);
++  CHECK(HasL1Entry(GuestAddr, HostAddr));
++
++  // Invalidate L1/L2 and Shared L3; LookupExistingBlockFast must miss again.
++  CHECK(Cache()->InvalidateCacheRange(0x90000ULL, 0x1000ULL));
++  CHECK(Cache()->Shared->InvalidateRange(0x90000ULL, 0x1000ULL));
++  CHECK(CTXImpl->LookupExistingBlockFast(Thread->CurrentFrame, GuestAddr) == 0);
++}
++
++TEST_CASE("LookupCache - UpdateDynamicL1Stats integer arithmetic avoids 64-bit threshold overflow") {
++  FEXCore::Config::Initialize();
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHE, "1");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHEINCREASECOUNTHEURISTIC, "18446744073709551615");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHEDECREASECOUNTHEURISTIC, "0");
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "1");
++
++  FEXCore::HostFeatures Features {};
++  Features.DCacheLineLog2 = 4;
++  Features.ProcessFeatures.Is64BitMode = 1;
++
++  FEXCore::SignalDelegator SignalDelegator {};
++  TestSyscallHandler SyscallHandler {};
++  auto CTX = FEXCore::Context::Context::CreateNewContext(Features);
++  CTX->SetSignalDelegator(&SignalDelegator);
++  CTX->SetSyscallHandler(&SyscallHandler);
++  REQUIRE(CTX->InitCore());
++
++  auto* Thread = CTX->CreateThread(nullptr);
++  REQUIRE(Thread != nullptr);
++
++  constexpr size_t InitialScaledMask = (8192 - 1) << 4;
++  REQUIRE(Thread->LookupCache->GetScaledL1PointerMask() == InitialScaledMask);
++
++  for (size_t i = 0; i < 1023; ++i) {
++    Thread->LookupCache->UpdateDynamicL1Stats(Thread, 0x1000ULL + i * 16, 0x400000ULL + i * 16);
++  }
++  std::this_thread::sleep_for(std::chrono::milliseconds(1050));
++  Thread->LookupCache->UpdateDynamicL1Stats(Thread, 0x2000ULL, 0x500000ULL);
++
++  // With __uint128_t comparison, UINT64_MAX * PeriodMs does not wrap and falsely trigger L1 growth.
++  CHECK(Thread->LookupCache->GetScaledL1PointerMask() == InitialScaledMask);
++
++  CTX->DestroyThread(Thread);
++  CTX.reset();
++  FEXCore::Config::Shutdown();
++}
+diff --git a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+index 79d3eef..74a0732 100644
+--- a/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
++++ b/FEXCore/unittests/APITests/SyncCodeBufferUpdate.cpp
+@@ -148,3 +148,26 @@ TEST_CASE_METHOD(SyncCodeBufferFixture, "CompileBlock - SyncCodeBufferUpdate pre
+ 
+   munmap(GuestPage, 4096);
+ }
++
++TEST_CASE_METHOD(SyncCodeBufferFixture, "LookupExistingBlockFast - syncs rotated CodeBuffer before L3 lookup") {
++  std::weak_ptr<FEXCore::CPU::CodeBuffer> WeakBufferA = CTXImpl->GetLatest();
++  auto* SharedA = Thread2->LookupCache->Shared;
++  constexpr uint64_t GuestRIP = 0x70000ULL;
++  {
++    auto lk = SharedA->AcquireWriteLock();
++    const std::array<uint64_t, 1> Pages {GuestRIP};
++    SharedA->AddBlockMapping(GuestRIP, Pages, reinterpret_cast<void*>(0xCAFE0000ULL), lk);
++  }
++
++  Thread1->CPUBackend->ClearCache();
++  REQUIRE(Thread1->LookupCache->Shared != SharedA);
++  REQUIRE(Thread2->LookupCache->Shared == SharedA);
++  REQUIRE_FALSE(WeakBufferA.expired());
++
++  // LookupExistingBlockFast must sync Thread2 to Buffer B before L3 lookup,
++  // releasing Buffer A and returning 0 instead of Buffer A's stale entry.
++  CHECK(CTXImpl->LookupExistingBlockFast(Thread2->CurrentFrame, GuestRIP) == 0);
++  CHECK(Thread2->LookupCache->Shared == Thread1->LookupCache->Shared);
++  CHECK(WeakBufferA.expired());
++  CHECK(Thread2->CurrentFrame->State.DeferredSignalRefCount.Load() == 0);
++}
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index eeb64a0..782d6f5 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -392,6 +392,12 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     }
+   }
+ 
++  if (Config.FastLookupInterruptFaultAddress && ArchHelpers::Context::GetPc(ucontext) == Config.FastLookupInterruptFaultAddress) {
++    // Faulted on the deferred-signal check after a fast L3 lookup hit: non-PreserveAll static registers
++    // and flags remain live in host registers and must be spilled before StoreThreadState snapshots GuestState.
++    SpillSRA(Thread, ucontext, 0);
++  }
++
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+   // Remember the guest-visible mask of the interrupted code: rt_sigreturn puts it back (SignalMaskFix).
+   // Matches Linux sigmask_to_save(): if waking from rt_sigsuspend, consume TIF_RESTORE_SIGMASK so the frame

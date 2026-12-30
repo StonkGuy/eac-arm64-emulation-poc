@@ -1,0 +1,168 @@
+From 244ff2c7136c3d9c621e2d26e12a967bf2ea888e Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:10 +0100
+Subject: [PATCH] Dispatcher: use BackwardLabel for l_Done and harden fast-exit
+ PC range
+
+l_Done in Dispatcher::NoBlock was declared as ARMEmitter::ForwardLabel,
+bound before l_Miss, and branched to backwards via b(&l_Done). Because
+Bind(ForwardLabel*) is a no-op with no prior forward references and
+b(ForwardLabel*) emits b #0 (0x14000000) expecting a future Bind(), the
+very first L3 miss in every process/test jumped into a single-instruction
+infinite self-loop after CompileBlock.
+
+Use ARMEmitter::BackwardLabel for l_Done so b(&l_Done) encodes the
+backward branch target directly. Also record FastLookupInterruptFaultEnd
+after the trailing br(TMP1) so SignalDelegator checks the full
+[FastLookupInterruptFaultAddress, FastLookupInterruptFaultEnd) range
+across guest, deferred, pause, and stop signals while non-PreserveAll
+SRA registers remain live.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  4 ++-
+ .../Interface/Core/Dispatcher/Dispatcher.h    |  1 +
+ .../include/FEXCore/Core/SignalDelegator.h    |  4 ++-
+ .../LinuxSyscalls/SignalDelegator.cpp         | 29 ++++++++++++-------
+ .../LinuxSyscalls/SignalDelegator.h           |  5 ++++
+ 5 files changed, 30 insertions(+), 13 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index ff4038e..431e026 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -338,7 +338,7 @@ void Dispatcher::EmitDispatcher() {
+ #if FEXCORE_HAS_PRESERVE_ALL_ATTR && !defined(ARCHITECTURE_arm64ec)
+     if (UseFastL3Lookup) {
+       ARMEmitter::ForwardLabel l_Miss;
+-      ARMEmitter::ForwardLabel l_Done;
++      ARMEmitter::BackwardLabel l_Done {};
+ 
+       const uint32_t PreserveSRAMask = GetPreserveAllSRAMask();
+ 
+@@ -388,6 +388,7 @@ void Dispatcher::EmitDispatcher() {
+       (void)Bind(&l_Done);
+       FastLookupInterruptFaultAddress = EmitSignalGuardExit();
+       br(TMP1);
++      FastLookupInterruptFaultEnd = GetCursorAddress<uint64_t>();
+ 
+       (void)Bind(&l_Miss);
+       // Fast L3 miss: Spill remaining GPRs, PF/AF, FPRs, and disable AFP bits in FPCR before CompileBlock.
+@@ -2859,6 +2860,7 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
+     .ThreadStopHandlerAddress = ThreadStopHandlerAddress,
+ 
+     .FastLookupInterruptFaultAddress = FastLookupInterruptFaultAddress,
++    .FastLookupInterruptFaultEnd = FastLookupInterruptFaultEnd,
+ 
+     // SRA information.
+     .SRAGPRCount = GPRCount,
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index e98cc20..92dff03 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -91,6 +91,7 @@ private:
+   uint64_t GuestSignal_SIGSEGV {};
+   uint64_t GuestSignal_SynchronousFault {};
+   uint64_t FastLookupInterruptFaultAddress {};
++  uint64_t FastLookupInterruptFaultEnd {};
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index f2dab16..a21a4ee 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -46,8 +46,10 @@ struct SignalDelegatorConfig {
+   uint64_t ThreadStopHandlerAddressSpillSRA;
+   uint64_t ThreadStopHandlerAddress {};
+ 
+-  // InterruptFaultPage store PC on Dispatcher's fast L3 lookup path, where non-clobbered SRA registers remain live.
++  // InterruptFaultPage store PC and exclusive end (covering trailing br) on Dispatcher's fast L3 lookup exit,
++  // where non-clobbered SRA registers remain live.
+   uint64_t FastLookupInterruptFaultAddress {};
++  uint64_t FastLookupInterruptFaultEnd {};
+ 
+   // SRA information.
+   uint16_t SRAGPRCount;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 782d6f5..9675eb1 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -392,9 +392,9 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     }
+   }
+ 
+-  if (Config.FastLookupInterruptFaultAddress && ArchHelpers::Context::GetPc(ucontext) == Config.FastLookupInterruptFaultAddress) {
+-    // Faulted on the deferred-signal check after a fast L3 lookup hit: non-PreserveAll static registers
+-    // and flags remain live in host registers and must be spilled before StoreThreadState snapshots GuestState.
++  if (IsAddressInFastLookupExit(ArchHelpers::Context::GetPc(ucontext))) {
++    // Faulted on the deferred-signal check (or trailing br) on Dispatcher's fast L3 lookup exit:
++    // non-PreserveAll static registers and flags remain live in host registers and must be spilled before StoreThreadState.
+     SpillSRA(Thread, ucontext, 0);
+   }
+ 
+@@ -618,17 +618,23 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+   auto Frame = Thread->CurrentFrame;
+ 
+   if (SignalReason == SignalEvent::Pause) {
++    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
++    const bool InFastExit = IsAddressInFastLookupExit(OldPC);
++    if (InFastExit) {
++      SpillSRA(Thread, ucontext, 0);
++    }
++
+     // Store our thread state so we can come back to this
+     StoreThreadState(Thread, Signal, ucontext);
+ 
+-    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext))) {
+-      // We are in jit, SRA must be spilled
++    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || InFastExit) {
++      // We are in jit (or fast L3 lookup exit where SRA is live), SRA must be spilled
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
+     } else {
+       // We are in non-jit, SRA is already spilled
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)), "Signals in dispatcher have unsynchronized "
+-                                                                                        "context");
++      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(OldPC), "Signals in dispatcher have unsynchronized "
++                                                        "context");
+ #endif
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddress);
+     }
+@@ -653,15 +659,16 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
+     // Our ref counting doesn't matter anymore
+     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
+ 
++    const uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
+     // Set the new PC
+-    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext))) {
+-      // We are in jit, SRA must be spilled
++    if (CTX->IsAddressInCodeBuffer(Thread, OldPC) || IsAddressInFastLookupExit(OldPC)) {
++      // We are in jit (or fast L3 lookup exit where SRA is live), SRA must be spilled
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddressSpillSRA);
+     } else {
+       // We are in non-jit, SRA is already spilled
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)), "Signals in dispatcher have unsynchronized "
+-                                                                                        "context");
++      LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(OldPC), "Signals in dispatcher have unsynchronized "
++                                                        "context");
+ #endif
+       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddress);
+     }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 1721b7a..24cabf6 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -242,6 +242,11 @@ private:
+     return Address >= Config.DispatcherBegin && Address < Config.DispatcherEnd;
+   }
+ 
++  bool IsAddressInFastLookupExit(uint64_t Address) const {
++    return Config.FastLookupInterruptFaultAddress && Address >= Config.FastLookupInterruptFaultAddress &&
++           Address < Config.FastLookupInterruptFaultEnd;
++  }
++
+   /*
+    * Signal frames on 32-bit architecture needs to match exactly how the kernel generates the frame.
+    * This is because large parts of the signal frame definition is part of the UAPI.

@@ -1,0 +1,131 @@
+From 6c626bfb1db33dd7a409c9d2c27ffd0150e0d60a Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:56:26 +0100
+Subject: [PATCH] LinuxSyscalls: add x64 clock_gettime vDSO passthrough and
+ pre-DeferGuard no-op GuestSigProcMask fast path
+
+---
+ .../LinuxSyscalls/SignalDelegator.cpp         | 33 ++++++++++++++-----
+ .../LinuxSyscalls/Syscalls/Passthrough.cpp    | 14 +++++++-
+ .../Tools/LinuxEmulation/VDSO_Emulation.cpp   |  4 +++
+ Source/Tools/LinuxEmulation/VDSO_Emulation.h  |  4 +++
+ 4 files changed, 45 insertions(+), 10 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index d1d2592..d0d2f3f 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -1641,21 +1641,36 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread,
+       return -EINVAL;
+     }
+ 
++    uint64_t NewMask {};
++    if (how == SIG_BLOCK) {
++      NewMask = OldSet | SetVal;
++    } else if (how == SIG_UNBLOCK) {
++      NewMask = OldSet & ~SetVal;
++    } else {
++      NewMask = SetVal;
++    }
++
++    const uint64_t RequiredMask = RequiredSignalsMask.load(std::memory_order_relaxed);
++    if (NewMask == OldSet && SignalMaskFix() && Thread->SignalInfo.CurrentHostSignalMaskValid &&
++        (NewMask & ~RequiredMask) == Thread->SignalInfo.CurrentHostSignalMask &&
++        (how == SIG_BLOCK || (Thread->SignalInfo.PendingSignals & ~NewMask) == 0)) {
++      if (Thread->Thread->CurrentFrame->SignalHandlerRefCounter != 0) {
++        SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::ProcMask, how, RawSet, OldSet);
++      }
++      if (oldset) {
++        *oldset = OldSet;
++      }
++      return 0;
++    }
++
+     // Defer async signals across the mask + SYS_rt_sigprocmask update so an arriving handler cannot
+     // observe a half-updated mask or restore a stale Top.SigMask / CurrentHostSignalMask.
+     const size_t DeferredCountAtEntry = Thread->SignalInfo.DeferredSignalFrames.size();
+     {
+       FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
+ 
+-      if (how == SIG_BLOCK) {
+-        Thread->SignalInfo.CurrentSignalMask.Val |= SetVal;
+-      } else if (how == SIG_UNBLOCK) {
+-        Thread->SignalInfo.CurrentSignalMask.Val &= ~SetVal;
+-      } else {
+-        Thread->SignalInfo.CurrentSignalMask.Val = SetVal;
+-      }
+-
+-      SyncHostSignalMaskDeferred(Thread, RequiredSignalsMask.load(std::memory_order_relaxed), DeferredCountAtEntry, SignalMaskFix());
++      Thread->SignalInfo.CurrentSignalMask.Val = NewMask;
++      SyncHostSignalMaskDeferred(Thread, RequiredMask, DeferredCountAtEntry, SignalMaskFix());
+     }
+     if (Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0 &&
+         Thread->SignalInfo.DeferredSignalFrames.empty()) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+index 42b3364..0f9c26b 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+@@ -11,6 +11,9 @@ $end_info$
+ #include "LinuxSyscalls/x32/Syscalls.h"
+ #include "LinuxSyscalls/PtraceEmu.h"
+ #include "LinuxSyscalls/SignalTrace.h"
++#include "VDSO_Emulation.h"
++
++#include <time.h>
+ 
+ #include <errno.h>
+ #include <sys/socket.h>
+@@ -514,7 +517,16 @@ namespace x64 {
+     REGISTER_SYSCALL_IMPL_X64(timer_settime, SyscallPassthrough4<SYSCALL_DEF(timer_settime)>);
+     REGISTER_SYSCALL_IMPL_X64(timer_gettime, SyscallPassthrough2<SYSCALL_DEF(timer_gettime)>);
+     REGISTER_SYSCALL_IMPL_X64(clock_settime, SyscallPassthrough2<SYSCALL_DEF(clock_settime)>);
+-    REGISTER_SYSCALL_IMPL_X64(clock_gettime, SyscallPassthrough2<SYSCALL_DEF(clock_gettime)>);
++    REGISTER_SYSCALL_IMPL_X64(
++      clock_gettime, [](FEXCore::Core::CpuStateFrame* Frame, clockid_t clk_id, struct timespec* tp) -> uint64_t {
++        if (tp != nullptr && (clk_id == CLOCK_REALTIME || clk_id == CLOCK_MONOTONIC || clk_id == CLOCK_REALTIME_COARSE ||
++                               clk_id == CLOCK_MONOTONIC_COARSE || clk_id == CLOCK_BOOTTIME)) {
++          if (auto* Fn = FEX::VDSO::GetHostClockGetTime()) {
++            return static_cast<uint64_t>(static_cast<int64_t>(Fn(clk_id, tp)));
++          }
++        }
++        return SyscallPassthrough2<SYSCALL_DEF(clock_gettime)>(Frame, static_cast<uint64_t>(clk_id), reinterpret_cast<uint64_t>(tp));
++      });
+     REGISTER_SYSCALL_IMPL_X64(clock_getres, SyscallPassthrough2<SYSCALL_DEF(clock_getres)>);
+     REGISTER_SYSCALL_IMPL_X64(clock_nanosleep, SyscallPassthrough4<SYSCALL_DEF(clock_nanosleep)>);
+     REGISTER_SYSCALL_IMPL_X64(mq_open, SyscallPassthrough4<SYSCALL_DEF(mq_open)>);
+diff --git a/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp b/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp
+index 50a9bae..5544ee4 100644
+--- a/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp
++++ b/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp
+@@ -900,6 +900,10 @@ const std::span<FEXCore::IR::ThunkDefinition> GetVDSOThunkDefinitions(bool Is64B
+   return std::span(VDSODefinitions.begin(), VDSODefinitions.end() - (Is64Bit ? 0 : 1));
+ }
+ 
++ClockGetTimeFn GetHostClockGetTime() {
++  return VDSOHandlers::ClockGetTimePtr;
++}
++
+ const VDSOEntrypoints& GetVDSOSymbols() {
+   return VDSOPointers;
+ }
+diff --git a/Source/Tools/LinuxEmulation/VDSO_Emulation.h b/Source/Tools/LinuxEmulation/VDSO_Emulation.h
+index 8a03409..6e823f5 100644
+--- a/Source/Tools/LinuxEmulation/VDSO_Emulation.h
++++ b/Source/Tools/LinuxEmulation/VDSO_Emulation.h
+@@ -6,6 +6,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <span>
++#include <time.h>
+ 
+ namespace FEXCore::Core {
+ struct InternalThreadState;
+@@ -38,5 +39,8 @@ void UnloadVDSOMapping(FEXCore::Core::InternalThreadState* Thread, FEX::HLE::Sys
+ uint64_t GetVSyscallEntry(const void* VDSOBase);
+ 
+ const std::span<FEXCore::IR::ThunkDefinition> GetVDSOThunkDefinitions(bool Is64Bit);
++using ClockGetTimeFn = int (*)(clockid_t, struct timespec*);
++ClockGetTimeFn GetHostClockGetTime();
++
+ const VDSOEntrypoints& GetVDSOSymbols();
+ } // namespace FEX::VDSO

@@ -1,0 +1,413 @@
+From 343cac94f1cdbc8c092fa2b94397db516a7c4224 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:44:28 +0100
+Subject: [PATCH] SignalDelegator: replace 64-atomic loops and elide no-op
+ sigprocmask
+
+Maintain RequiredSignalsMask under HostDelegatorMutex, cache each
+thread's CurrentHostSignalMask across signal state transitions to elide
+redundant SYS_rt_sigprocmask calls, and guard CheckForPendingSignals in
+GuestSigProcMask when no newly unmasked signal can be pending.
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ .../LinuxSyscalls/SignalDelegator.cpp         | 179 +++++++++++++-----
+ .../LinuxSyscalls/SignalDelegator.h           |   4 +
+ .../LinuxSyscalls/ThreadManager.h             |   5 +
+ 3 files changed, 136 insertions(+), 52 deletions(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 21149d8..40c7a7a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -66,12 +66,6 @@ static void SignalHandlerThunk(int Signal, siginfo_t* Info, void* UContext) {
+   ThreadObject->SignalInfo.Delegator->HandleSignal(ThreadObject, Signal, Info, UContext);
+ }
+ 
+-static uint64_t SigIsMember(GuestSAMask* Set, int Signal) {
+-  // Signal 0 isn't real, so everything is offset by one inside the set
+-  Signal -= 1;
+-  return (Set->Val >> Signal) & 1;
+-}
+-
+ /**
+  * @name Signal frame setup
+  * @{ */
+@@ -82,18 +76,36 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
+     LogMan::Msg::AFmt("Thread {} has received a signal and hasn't registered itself with the delegate! Programming error!",
+                       FHU::Syscalls::gettid());
+   } else {
++    const bool PrevHostReturnMaskInvalid = Thread->SignalInfo.HostReturnMaskInvalid;
++    Thread->SignalInfo.HostReturnMaskInvalid = false;
++
++    auto FinishHostHandled = [this, Thread, UContext, PrevHostReturnMaskInvalid]() {
++      const bool Invalid = Thread->SignalInfo.HostReturnMaskInvalid;
++      Thread->SignalInfo.HostReturnMaskInvalid = PrevHostReturnMaskInvalid;
++      uint64_t ReturnHostMask {};
++      memcpy(&ReturnHostMask, &static_cast<const ucontext_t*>(UContext)->uc_sigmask, sizeof(uint64_t));
++      const uint64_t ExpectedHostMask =
++        Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
++      Thread->SignalInfo.CurrentHostSignalMask = ReturnHostMask;
++      Thread->SignalInfo.CurrentHostSignalMaskValid = !Invalid && SignalMaskFix() && (ReturnHostMask == ExpectedHostMask);
++    };
++
+     SignalHandler& Handler = HostHandlers[Signal];
+     for (auto& HandlerFunc : Handler.Handlers) {
+       if (HandlerFunc(Thread->Thread, Signal, Info, UContext)) {
++        FinishHostHandled();
+         // If the host handler handled the fault then we can continue now
+         return;
+       }
+     }
+ 
+     if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, Info, UContext)) {
++      FinishHostHandled();
+       return;
+     }
+ 
++    Thread->SignalInfo.HostReturnMaskInvalid = PrevHostReturnMaskInvalid;
++
+     // Now let the frontend handle the signal
+     // It's clearly a guest signal and this ends up being an OS specific issue
+     HandleGuestSignal(Thread, Signal, Info, UContext);
+@@ -301,7 +313,25 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
+         NewGuestMask = GuestUContext->uc_sigmask.val[0] & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+       }
+       ThreadObject->SignalInfo.CurrentSignalMask.Val = NewGuestMask;
++      const uint64_t RequiredMask = RequiredSignalsMask.load(std::memory_order_relaxed);
++      const uint64_t ExpectedHostMask = NewGuestMask & ~RequiredMask;
++      if (NewGuestMask != Context->GuestSignalMask) {
++        memcpy(&ArchHelpers::Context::GetUContext(ucontext)->uc_sigmask, &ExpectedHostMask, sizeof(uint64_t));
++      } else {
++        // Handler did not edit uc_sigmask: preserve Context->sa_mask (e.g. if an async signal interrupted a host handler).
++        const uint64_t RestoredHostMask = Context->sa_mask & ~RequiredMask;
++        if (RestoredHostMask != Context->sa_mask) {
++          memcpy(&ArchHelpers::Context::GetUContext(ucontext)->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
++        }
++      }
++      // Keep the cached host mask invalidated while CheckForPendingSignals and RestoreFrame_* run;
++      // HandleSignal::FinishHostHandled() finalizes it directly from UContext->uc_sigmask right before rt_sigreturn.
++      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = false;
+       CheckForPendingSignals(ThreadObject);
++    } else {
++      ThreadObject->SignalInfo.CurrentHostSignalMask = Context->sa_mask;
++      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = false;
++      ThreadObject->SignalInfo.HostReturnMaskInvalid = true;
+     }
+   }
+ 
+@@ -363,7 +393,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+ 
+   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+   // Remember the guest-visible mask of the interrupted code: rt_sigreturn puts it back (SignalMaskFix).
+-  ContextBackup->GuestSignalMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
++  // Matches Linux sigmask_to_save(): if waking from rt_sigsuspend, consume TIF_RESTORE_SIGMASK so the frame
++  // saves the pre-suspend mask and handler uc_sigmask edits survive rt_sigsuspend return.
++  if (ThreadObject->SignalInfo.PendingSigSuspendRestore) {
++    ContextBackup->GuestSignalMask = ThreadObject->SignalInfo.PreviousSuspendMask.Val;
++    ThreadObject->SignalInfo.PendingSigSuspendRestore = false;
++  } else {
++    ContextBackup->GuestSignalMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
++  }
+ 
+   // A SECCOMP_RET_TRAP SIGSYS reports the instruction *after* the trapped syscall, so present the handler with that
+   // address in its ucontext (Linux does the same). The frame's RIP, and therefore OriginalRIP, is still the `syscall`
+@@ -689,13 +726,8 @@ uint64_t SignalDelegator::GetNewSigMask(int Signal) const {
+     NewMask |= (1ULL << (Signal - 1));
+   }
+ 
+-  // Walk our required signals and stop masking them if requested
+-  for (size_t i = 0; i < MAX_SIGNALS; ++i) {
+-    if (HostHandlers[i + 1].Required.load(std::memory_order_relaxed)) {
+-      // Never mask our required signals
+-      NewMask &= ~(1ULL << i);
+-    }
+-  }
++  // Stop masking our required signals or unmaskable signals (SIGKILL/SIGSTOP)
++  NewMask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) | RequiredSignalsMask.load(std::memory_order_relaxed));
+ 
+   return NewMask;
+ }
+@@ -756,6 +788,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       if (ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
+         // No signals to defer. Just set the fault page back to RW and continue execution.
+         // This occurs as a minor race condition between the refcount decrement and the access to the fault page.
++        memcpy(&ThreadObject->SignalInfo.CurrentHostSignalMask, &_context->uc_sigmask, sizeof(uint64_t));
++        ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+         return;
+       }
+ 
+@@ -764,6 +798,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       SigInfo = Top.Info;
+       // sig mask has been updated at the defer time, recover the original mask
+       memcpy(&_context->uc_sigmask, &Top.SigMask, sizeof(uint64_t));
++      ThreadObject->SignalInfo.CurrentHostSignalMask = Top.SigMask;
++      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+       ThreadObject->SignalInfo.DeferredSignalFrames.pop_back();
+ 
+       // Until we re-protect the page to PROT_NONE, FEX will now *permanently* defer signals and /not/ check them.
+@@ -808,6 +844,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     // Update our host signal mask so we don't hit race conditions with signals
+     // This allows us to maintain the expected signal mask through the guest signal handling and then all the way back again
+     sigmask_val[0] = GetNewSigMask(Signal);
++    ThreadObject->SignalInfo.CurrentHostSignalMask = sigmask_val[0];
++    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+ 
+     SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Deferred, Signal, 0, 0);
+ 
+@@ -824,6 +862,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     // Add it to the pending signal list
+     ThreadObject->SignalInfo.PendingSignals |= 1ULL << (Signal - 1);
+     SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Masked, Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val, ThreadObject->SignalInfo.PendingSignals);
++    memcpy(&ThreadObject->SignalInfo.CurrentHostSignalMask, &_context->uc_sigmask, sizeof(uint64_t));
++    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+     return;
+   }
+ 
+@@ -840,6 +880,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       // This way the parent process can know it died correctly
+     }
+   } else if (Handler.GuestAction.sigaction_handler.handler == SIG_IGN) {
++    memcpy(&ThreadObject->SignalInfo.CurrentHostSignalMask, &_context->uc_sigmask, sizeof(uint64_t));
++    ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+     return;
+   } else {
+     if (Handler.GuestHandler &&
+@@ -854,18 +896,15 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+         }
+         GuestNew &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+         ThreadObject->SignalInfo.CurrentSignalMask.Val = GuestNew;
+-        NewMask = GuestNew;
+-        for (size_t i = 0; i < MAX_SIGNALS; ++i) {
+-          if (HostHandlers[i + 1].Required.load(std::memory_order_relaxed)) {
+-            NewMask &= ~(1ULL << i); // never mask our required signals at the host level
+-          }
+-        }
++        NewMask = GuestNew & ~RequiredSignalsMask.load(std::memory_order_relaxed); // never mask our required signals at the host level
+       }
+       SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Delivered, Signal, reinterpret_cast<uint64_t>(Handler.GuestAction.sigaction_handler.sigaction), NewMask);
+ 
+       // Update our host signal mask so we don't hit race conditions with signals
+       // This allows us to maintain the expected signal mask through the guest signal handling and then all the way back again
+       memcpy(&_context->uc_sigmask, &NewMask, sizeof(uint64_t));
++      ThreadObject->SignalInfo.CurrentHostSignalMask = NewMask;
++      ThreadObject->SignalInfo.CurrentHostSignalMaskValid = true;
+ 
+       // We handled this signal, continue running
+       return;
+@@ -969,13 +1008,7 @@ bool SignalDelegator::UpdateHostThunk(int Signal) {
+   // This'll likely be SIGILL, SIGBUS, SIG63
+ 
+   // If the guest has masked some signals then we need to also mask those signals
+-  for (size_t i = 1; i < HostHandlers.size(); ++i) {
+-    if (HostHandlers[i].Required.load(std::memory_order_relaxed)) {
+-      SignalHandler.HostAction.sa_mask &= ~(1ULL << (i - 1));
+-    } else if (SigIsMember(&SignalHandler.GuestAction.sa_mask, i)) {
+-      SignalHandler.HostAction.sa_mask |= (1ULL << (i - 1));
+-    }
+-  }
++  SignalHandler.HostAction.sa_mask = SignalHandler.GuestAction.sa_mask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
+ 
+   // Check for SIG_IGN
+   if (SignalHandler.GuestAction.sigaction_handler.handler == SIG_IGN && HostHandlers[Signal].Required.load(std::memory_order_relaxed) == false) {
+@@ -1258,7 +1291,9 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
+   }
+ 
+   // Get the current host signal mask
+-  ::syscall(SYS_rt_sigprocmask, 0, nullptr, &Thread->SignalInfo.CurrentSignalMask.Val, 8);
++  ::syscall(SYS_rt_sigprocmask, 0, nullptr, &Thread->SignalInfo.CurrentHostSignalMask, 8);
++  Thread->SignalInfo.CurrentHostSignalMaskValid = true;
++  Thread->SignalInfo.CurrentSignalMask.Val = Thread->SignalInfo.CurrentHostSignalMask;
+ 
+   if (Thread->Thread) {
+     // Reserve a small amount of deferred signal frames. Usually the stack won't be utilized beyond
+@@ -1302,11 +1337,21 @@ void SignalDelegator::ReleaseDeferredTLSState(FEX::HLE::ThreadStateObject* Threa
+   }
+ }
+ 
++void SignalDelegator::UpdateRequiredSignalsMask(int Signal, bool Required) {
++  if (Signal >= 1 && Signal <= static_cast<int>(MAX_SIGNALS)) {
++    const uint64_t Bit = 1ULL << (Signal - 1);
++    uint64_t Mask = RequiredSignalsMask.load(std::memory_order_relaxed);
++    Mask = Required ? (Mask | Bit) : (Mask & ~Bit);
++    RequiredSignalsMask.store(Mask, std::memory_order_relaxed);
++  }
++}
++
+ void SignalDelegator::FrontendRegisterHostSignalHandler(int Signal, bool Required) {
+   // Linux signal handlers are per-process rather than per thread
+   // Multiple threads could be calling in to this
+   std::lock_guard lk(HostDelegatorMutex);
+   HostHandlers[Signal].Required = Required;
++  UpdateRequiredSignalsMask(Signal, Required);
+   InstallHostThunk(Signal);
+ }
+ 
+@@ -1315,6 +1360,7 @@ void SignalDelegator::FrontendRegisterFrontendHostSignalHandler(int Signal, bool
+   // Multiple threads could be calling in to this
+   std::lock_guard lk(HostDelegatorMutex);
+   HostHandlers[Signal].Required = Required;
++  UpdateRequiredSignalsMask(Signal, Required);
+   InstallHostThunk(Signal);
+ }
+ 
+@@ -1463,32 +1509,43 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread,
+   auto OldSet = Thread->SignalInfo.CurrentSignalMask.Val;
+ 
+   if (set) {
+-    uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+-    if (how == SIG_BLOCK) {
+-      Thread->SignalInfo.CurrentSignalMask.Val |= *set & IgnoredSignalsMask;
+-    } else if (how == SIG_UNBLOCK) {
+-      Thread->SignalInfo.CurrentSignalMask.Val &= ~(*set & IgnoredSignalsMask);
+-    } else if (how == SIG_SETMASK) {
+-      Thread->SignalInfo.CurrentSignalMask.Val = *set & IgnoredSignalsMask;
+-    } else {
++    const uint64_t RawSet = *set;
++    const uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
++    const uint64_t SetVal = RawSet & IgnoredSignalsMask;
++    if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
+       return -EINVAL;
+     }
+ 
+-    uint64_t HostMask = Thread->SignalInfo.CurrentSignalMask.Val;
+-    // Now actually set the host mask
+-    // This will hide from the guest that we are not actually setting all of the masks it wants
+-    for (size_t i = 0; i < MAX_SIGNALS; ++i) {
+-      if (HostHandlers[i + 1].Required.load(std::memory_order_relaxed)) {
+-        // If it is a required host signal then we can't mask it
+-        HostMask &= ~(1ULL << i);
++    // Defer async signals across the mask + SYS_rt_sigprocmask update so an arriving handler cannot
++    // observe a half-updated mask or clobber CurrentHostSignalMask via RestoreThreadState.
++    {
++      FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
++
++      if (how == SIG_BLOCK) {
++        Thread->SignalInfo.CurrentSignalMask.Val |= SetVal;
++      } else if (how == SIG_UNBLOCK) {
++        Thread->SignalInfo.CurrentSignalMask.Val &= ~SetVal;
++      } else {
++        Thread->SignalInfo.CurrentSignalMask.Val = SetVal;
++      }
++
++      const uint64_t HostMask = Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
++      // Now actually set the host mask when it differs from the kernel's current mask (or cache is invalid).
++      // This will hide from the guest that we are not actually setting all of the masks it wants.
++      if (!Thread->SignalInfo.CurrentHostSignalMaskValid || HostMask != Thread->SignalInfo.CurrentHostSignalMask) {
++        const size_t DeferredCountBefore = Thread->SignalInfo.DeferredSignalFrames.size();
++        ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
++        if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountBefore) {
++          Thread->SignalInfo.CurrentHostSignalMask = HostMask;
++          Thread->SignalInfo.CurrentHostSignalMaskValid = true;
++        }
+       }
+     }
+ 
+-    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+     // Wine brackets every server call with a block/restore pair (tens of thousands per second): only the ones made inside a guest
+     // signal handler are interesting.
+     if (Thread->Thread->CurrentFrame->SignalHandlerRefCounter != 0) {
+-      SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::ProcMask, how, *set, Thread->SignalInfo.CurrentSignalMask.Val);
++      SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::ProcMask, how, RawSet, Thread->SignalInfo.CurrentSignalMask.Val);
+     }
+   }
+ 
+@@ -1496,7 +1553,9 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread,
+     *oldset = OldSet;
+   }
+ 
+-  CheckForPendingSignals(Thread);
++  if (set && how != SIG_BLOCK && (Thread->SignalInfo.PendingSignals & ~Thread->SignalInfo.CurrentSignalMask.Val) != 0) {
++    CheckForPendingSignals(Thread);
++  }
+ 
+   return 0;
+ }
+@@ -1534,6 +1593,7 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
+   Thread->SignalInfo.PreviousSuspendMask = Thread->SignalInfo.CurrentSignalMask;
+   // Set the new mask
+   Thread->SignalInfo.CurrentSignalMask.Val = *set & IgnoredSignalsMask;
++  Thread->SignalInfo.PendingSigSuspendRestore = true;
+   sigset_t HostSet {};
+ 
+   sigemptyset(&HostSet);
+@@ -1553,11 +1613,25 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
+   // This can happen in the case that the guest has sent signal that we can't block
+   uint64_t Result = sigsuspend(&HostSet);
+ 
+-  // Restore Previous signal mask we are emulating
+-  // XXX: Might be unsafe if the signal handler adjusted the thread's signal mask
+-  // But since we don't support the guest adjusting the mask through the context object
+-  // then this is safe-ish
+-  Thread->SignalInfo.CurrentSignalMask = Thread->SignalInfo.PreviousSuspendMask;
++  // Restore Previous signal mask if no waking handler consumed PendingSigSuspendRestore (or without SignalMaskFix),
++  // and resync the kernel mask if CurrentHostSignalMask disagrees with the resulting guest mask.
++  {
++    FEXCore::DeferredSignalRefCountGuard DeferGuard {Thread->Thread};
++    if (Thread->SignalInfo.PendingSigSuspendRestore || !SignalMaskFix()) {
++      Thread->SignalInfo.CurrentSignalMask = Thread->SignalInfo.PreviousSuspendMask;
++    }
++    Thread->SignalInfo.PendingSigSuspendRestore = false;
++    const uint64_t ExpectedHostMask =
++      Thread->SignalInfo.CurrentSignalMask.Val & ~RequiredSignalsMask.load(std::memory_order_relaxed);
++    if (!Thread->SignalInfo.CurrentHostSignalMaskValid || Thread->SignalInfo.CurrentHostSignalMask != ExpectedHostMask) {
++      const size_t DeferredCountBefore = Thread->SignalInfo.DeferredSignalFrames.size();
++      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &ExpectedHostMask, nullptr, 8);
++      if (Thread->SignalInfo.DeferredSignalFrames.size() == DeferredCountBefore) {
++        Thread->SignalInfo.CurrentHostSignalMask = ExpectedHostMask;
++        Thread->SignalInfo.CurrentHostSignalMaskValid = true;
++      }
++    }
++  }
+ 
+   CheckForPendingSignals(Thread);
+ 
+@@ -1578,8 +1652,9 @@ uint64_t SignalDelegator::GuestSignalFD(int fd, const uint64_t* set, size_t sigs
+   sigset_t HostSet {};
+   sigemptyset(&HostSet);
+ 
++  const uint64_t RequiredMask = RequiredSignalsMask.load(std::memory_order_relaxed);
+   for (size_t i = 0; i < MAX_SIGNALS; ++i) {
+-    if (HostHandlers[i + 1].Required.load(std::memory_order_relaxed)) {
++    if (RequiredMask & (1ULL << i)) {
+       // For now skip our internal signals
+       continue;
+     }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 215c8e6..1721b7a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -204,6 +204,8 @@ private:
+   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType UnalignedHandlerType {FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier};
+ 
+   std::array<SignalHandler, MAX_SIGNALS + 1> HostHandlers {};
++  std::atomic<uint64_t> RequiredSignalsMask {0};
++  static_assert(std::atomic<uint64_t>::is_always_lock_free);
+ 
+   FEX::VDSO::VDSOEntrypoints VDSOPointers {};
+ 
+@@ -212,6 +214,8 @@ private:
+   bool SupportsAVX;
+   bool SupportsSVE256;
+ 
++  void UpdateRequiredSignalsMask(int Signal, bool Required);
++
+   // Called from the thunk handler to handle the signal
+   void HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext);
+   bool HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+index d0b0d7c..d2903d0 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+@@ -79,6 +79,11 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
+     };
+     // This is the thread's current signal mask
+     FEX::HLE::GuestSAMask CurrentSignalMask {};
++    // Cached host kernel signal mask for eliding no-op rt_sigprocmask syscalls
++    uint64_t CurrentHostSignalMask {};
++    bool CurrentHostSignalMaskValid {};
++    bool PendingSigSuspendRestore {};
++    bool HostReturnMaskInvalid {};
+     // The mask prior to a suspend
+     FEX::HLE::GuestSAMask PreviousSuspendMask {};
+ 

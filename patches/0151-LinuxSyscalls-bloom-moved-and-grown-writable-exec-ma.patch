@@ -1,0 +1,25 @@
+From f43a3707a33509c4e92b31d00d8e250ecb600b36 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:03:18 +0100
+Subject: [PATCH] LinuxSyscalls: bloom moved and grown writable+exec mappings
+ in TrackMremap
+
+---
+ .../LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp      | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 69f8cf5..c8b5c08 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -1205,7 +1205,9 @@ SyscallHandler::TrackMremapResult SyscallHandler::TrackMremap(FEXCore::Core::Int
+     Res.AddTouch =
+       VMATracking.TrackVMARange(CTX, OldResource, NewAddress, OldOffset, NewSize, NewFlags, OldProt, ReadImpliesExec, &DeferredDeletions);
+   }
+-  if (OldFlags.Shared && OldProt.Writable && ResourceHasOtherExecutableMirror(OldResource, NewAddress, ReadImpliesExec)) {
++  if (OldProt.Writable &&
++      (((NewAddress != OldAddress || NewSize > OldSize) && OldProt.IsExecutable(ReadImpliesExec)) ||
++       (OldFlags.Shared && ResourceHasOtherExecutableMirror(OldResource, NewAddress, ReadImpliesExec)))) {
+     if (NewSize <= 64ULL * 1024 * 1024) {
+       MarkProtectedCodePagesInBloom(NewAddress, NewSize);
+     } else {

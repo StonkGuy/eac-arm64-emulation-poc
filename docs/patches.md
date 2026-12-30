@@ -1,12 +1,12 @@
 # The patch series
 
-Eighty-six source commits against **FEX-Emu 2611.1** (base commit `4f9c1f1`; fifty-three in `eac-2611.1`, plus follow-up fixes in `eac-2611.2` and `eac-2611.3`; until `eac-2610.5` the series was on FEX-2610 `14c9268`). 0001–0010 were developed and measured on 2609.1
+138 source commits against **FEX-Emu 2611.1** (base commit `4f9c1f1`; fifty-three in `eac-2611.1`, the rest in `eac-2611.2` to `eac-2611.8`, see L; until `eac-2610.5` the series was on FEX-2610 `14c9268`). 0001–0010 were developed and measured on 2609.1
 (`9fbdc00`) and rebase onto 2610 with no code changes; 0011–0020 were written against 2610; 0022–0026 on top of 0001–0020
 (`0021` is withdrawn, see below); 0033 and 0035 were added on top of 0026, 0036–0039 and 0041–0053 (group H) in `eac-2610.3`, 0054–0070 (group I) in `eac-2610.4`, and 0071 (group J) in `eac-2610.5`; `eac-2611.1` rebased the series onto FEX-2611.1 and left out five patches that it provides (K). They are not all the same kind of thing, so they are
 grouped here by what they are for.
 
 **Where the code lives.** Each patch is one commit on branch `eac-2611` of [StonkGuy/FEX](https://github.com/StonkGuy/FEX/tree/eac-2611) (release tag
-`eac-2611.3`), and every test named below is in that branch's
+`eac-2611.8`), and every test named below is in that branch's
 [`eac-tests/`](https://github.com/StonkGuy/FEX/tree/eac-2611/eac-tests). `patches/` here is a generated snapshot of
 those commits; send changes to the fork.
 
@@ -429,16 +429,38 @@ reference, InstCountCI (108/108), and a live VRChat session (EAC session, world 
 - **Adapted:** 0004, 0011 and 0042 (text only; 0011's `CPUIDFault` moved with upstream's thread state), 0055 (to
   upstream's larger fault record), 0060 and 0065 (merged with upstream's partial-instruction fault decoding).
 - **Disk cache:** 0056 is the fork's format version, starting at revision 1 on upstream version 43 (`33067`) in
-  `eac-2611.1` and now revision 4 (`33835`) in `eac-2611.3`; the earlier `eac-2610` revisions 0057, 0062 and 0068
+  `eac-2611.1` and now revision 7 (`34603`) in `eac-2611.8`; the earlier `eac-2610` revisions 0057, 0062 and 0068
   were folded into it. A cache written by an older revision or an `eac-2610` build is not reused.
 - **InstCountCI:** 0058, 0063 and 0069 are replaced by 0072 and 0073, regenerated on an Arm64 runner: POPF and POP SS
   take three more instructions, MOV from FS/GS one more (0054, 0055).
 - FEX-2611 itself reports more CPU features to the guest (for example BF16, AVX-NE-CONVERT, SHA512, SERIALIZE), which
   an anti-cheat fingerprint may notice.
 
+## L. Performance and follow-up fixes (`eac-2611.2` to `eac-2611.8`)
+
+The commits after 0073, numbered in commit order. Apart from the items marked *fix*, they change speed, not behaviour,
+and apply to any program; the frame rates were only measured in VRChat.
+
+- **`eac-2611.2`** — *fix:* the disk cache is off in a forked child (upstream `90ef268d`) and `OP_PUSH`/`OP_POP` are no
+  longer merged across guest instructions, where a fault between the two could not be reported exactly. Faster block
+  lookup and indirect branches, more branch folding, no invalidation for non-executable mappings.
+- **`eac-2611.3`** — *fix:* a start-up stall under `ntsync` that `eac-2611.2` introduced (`preserve_all` on
+  `LookupCache::FindBlock`). Do not use `eac-2611.2`.
+- **`eac-2611.4`** — *fix:* races in deferred signals, `sigsuspend`, `mprotect`/`mremap` tracking and SMC single-stepping.
+  Up to 512 MiB of translated code.
+- **`eac-2611.6`** — filters that skip needless self-modifying-code checks, batched disk-cache writes, a smaller first-level
+  cache per thread, LSE atomics on Apple Silicon.
+- **`eac-2611.7`** — shorter code for single-source shuffles and 32-bit register moves, fewer locks and allocations in
+  `epoll` and path handling.
+- **`eac-2611.8`** — a short path for syscalls that need no emulation. It is not taken while a seccomp filter is
+  active, the process is traced, or Syscall User Dispatch would trap the call.
+
+Checked in the fork's CI (`eac-tests` on Arm64 and natively on x86-64, InstCountCI) up to `eac-2611.7`; `eac-2611.8` in the
+SteamOS guest on an M2: EAC `301` and six VRChat worlds on the desktop, one in VR.
+
 ## Applying
 
-`scripts/build-fex.sh` clones `StonkGuy/FEX` at the pinned tag (`eac-2611.3`, where the series is already applied); it is idempotent (re-running on an already
+`scripts/build-fex.sh` clones `StonkGuy/FEX` at the pinned tag (`eac-2611.8`, where the series is already applied); it is idempotent (re-running on an already
 patched tree is a no-op). See the Quick start in the [README](../README.md).
 
 ## Fork it

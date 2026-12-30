@@ -1,0 +1,349 @@
+From d7dac40c86fb0b863ce3d524d38cb44f0dd1f855 Mon Sep 17 00:00:00 2001
+From: StonkGuy <68372320+StonkGuy@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:52:48 +0100
+Subject: [PATCH] Core: make LookupExistingBlockFast zero-spill under Clang 21
+ and drop preserve_all from slow helpers
+
+---
+ FEXCore/Source/Interface/Context/Context.h    |   4 +-
+ FEXCore/Source/Interface/Core/CPUBackend.cpp  |   2 +-
+ FEXCore/Source/Interface/Core/CPUBackend.h    |   2 +-
+ FEXCore/Source/Interface/Core/Core.cpp        | 163 ++++++++++++++++--
+ FEXCore/Source/Interface/Core/LookupCache.h   |   4 +-
+ FEXCore/include/FEXCore/Utils/CompilerDefs.h  |  10 ++
+ .../FEXCore/Utils/WritePriorityMutex.h        |  40 ++++-
+ 7 files changed, 203 insertions(+), 22 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 3299d5d..38af4e3 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -432,8 +432,8 @@ public:
+   };
+   [[nodiscard]]
+   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
+-  static FEXCORE_PRESERVE_ALL_ATTR uintptr_t LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
+-                                                                     uint64_t GuestRIP);
++  static FEXCORE_PRESERVE_ALL_ATTR FEXCORE_NO_STACK_PROTECTOR_ATTR uintptr_t
++  LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
+   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+ 
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index 4340296..1ce6b26 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -345,7 +345,7 @@ namespace CPU {
+     return nullptr;
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR bool CPUBackend::SyncCodeBufferUpdateSlow() {
++  bool CPUBackend::SyncCodeBufferUpdateSlow() {
+     if (!HasCodeBufferUpdate()) {
+       return false;
+     }
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index e88a13f..fef1a61 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -173,7 +173,7 @@ namespace CPU {
+     SharedCodeBufferManager& SharedCodeBuffers;
+ 
+   private:
+-    FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) bool SyncCodeBufferUpdateSlow();
++    __attribute__((noinline)) bool SyncCodeBufferUpdateSlow();
+     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
+   };
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 126c6ae..2c65a3d 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -905,26 +905,167 @@ static void MarkUnregisteredPagesExecutable(FEXCore::HLE::SyscallHandler* Syscal
+   SyscallHandler->MarkGuestExecutableRange(Thread, RunStart, RunLen);
+ }
+ 
+-// Note: Called under preserve_all ABI without resetting host FPCR (AH/FIZ/NEP remain active).
+-// Keep this function and its uncontended path free of FP/SIMD operations sensitive to host FPCR.
+-FEXCORE_PRESERVE_ALL_ATTR uintptr_t ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
+-                                                                         uint64_t GuestRIP) {
++namespace {
++enum LookupColdFlags : uint32_t {
++  COLD_WAKE_INVAL = 1U << 0,
++  COLD_WAKE_SHARED = 1U << 1,
++  COLD_UPDATE_L1_STATS = 1U << 2,
++  COLD_DO_LOOKUP = 1U << 3,
++};
++
++struct ScopedHostFPCR {
++  uint64_t SavedFPCR {};
++  ScopedHostFPCR() {
++#if defined(__aarch64__) || defined(_M_ARM64)
++    __asm__ volatile("mrs %0, fpcr" : "=r"(SavedFPCR));
++    if (SavedFPCR != 0) {
++      __asm__ volatile("msr fpcr, xzr" ::: "memory");
++    }
++#endif
++  }
++  ~ScopedHostFPCR() {
++#if defined(__aarch64__) || defined(_M_ARM64)
++    if (SavedFPCR != 0) {
++      __asm__ volatile("msr fpcr, %0" :: "r"(SavedFPCR) : "memory");
++    }
++#endif
++  }
++};
++
++__attribute__((noinline)) uintptr_t LookupExistingBlockColdImpl(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame,
++                                                                 uint64_t GuestRIP, uintptr_t CandidateHost, uint32_t ColdFlags) {
++  ScopedHostFPCR FPCRGuard;
++  auto* Thread = Frame->Thread;
++  auto* Cache = Thread->LookupCache.get();
++
++  if (ColdFlags & COLD_WAKE_SHARED) {
++    Cache->Shared->Lock.WakeWaitingWriter();
++  }
++  if (ColdFlags & COLD_WAKE_INVAL) {
++    CTX->CodeInvalidationMutex.WakeWaitingWriter();
++  }
++
++  if (ColdFlags & COLD_UPDATE_L1_STATS) {
++    Cache->UpdateDynamicL1StatsSlow(Thread, GuestRIP, CandidateHost);
++  }
++
++  if (ColdFlags & COLD_DO_LOOKUP) {
++    if constexpr (ContextImpl::BLOCK_DEBUGGING) {
++      if (CTX->BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
++        return 0;
++      }
++    }
++
++    auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Thread);
++    Thread->CPUBackend->SyncCodeBufferUpdate();
++    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
++  }
++
++  return CandidateHost;
++}
++
++// Preserve-all boundary wrapper: must remain a single tail/direct call with no locals so Clang 21
++// keeps the CSR save/restore frame at exactly 464 bytes (max SP offset +456 < 512).
++FEXCORE_PRESERVE_ALL_ATTR FEXCORE_NO_STACK_PROTECTOR_ATTR __attribute__((noinline)) uintptr_t
++LookupExistingBlockColdTail(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uintptr_t CandidateHost,
++                            uint32_t ColdFlags) {
++  return LookupExistingBlockColdImpl(CTX, Frame, GuestRIP, CandidateHost, ColdFlags);
++}
++} // namespace
++
++// Zero-spill preserve_all fast path entered from Dispatcher::NoBlock after L1 and L2 missed.
++// Dispatcher::NoBlock already holds DeferredSignalRefCount >= 1.
++// Do NOT add [[unlikely]] on non-trivial branches (triggers Clang 21 HotColdSplitting spills) or direct calls to AAPCS64 helpers.
++FEXCORE_PRESERVE_ALL_ATTR FEXCORE_NO_STACK_PROTECTOR_ATTR uintptr_t
++ContextImpl::LookupExistingBlockFast(ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+   if constexpr (BLOCK_DEBUGGING) {
+     if (CTX->BlockDebuggerTracker.IsSingleStepTarget(GuestRIP)) {
+       return 0;
+     }
+   }
+ 
+-  auto Thread = Frame->Thread;
++  if (GuestRIP == 0 || !CTX->CodeInvalidationMutex.TryLockSharedFast()) {
++    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP);
++  }
+ 
+-  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets looked up or compiled.
+-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Thread);
++  auto* Thread = Frame->Thread;
++  if (Thread->CPUBackend->HasCodeBufferUpdate()) {
++    const uint32_t WakeFlags = COLD_DO_LOOKUP | (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U);
++    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
++  }
+ 
+-  // Sync to the latest shared CodeBuffer before L3 lookup so idle threads do not pin superseded buffers.
+-  Thread->CPUBackend->SyncCodeBufferUpdate();
++  auto* Shared = Thread->LookupCache->Shared;
++  if (!Shared->Lock.TryLockSharedFast()) {
++    const uint32_t WakeFlags = COLD_DO_LOOKUP | (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake() ? COLD_WAKE_INVAL : 0U);
++    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
++  }
++
++  uintptr_t Host = 0;
++  {
++    const auto* Slots = Shared->FastL3Data;
++    const size_t Mask = Shared->FastL3Mask;
++    if (Slots) {
++      size_t Idx = LookupCache::GuestToHostMap::FastL3Hash(GuestRIP) & Mask;
++      size_t Rem = Mask + 1;
++      do {
++        const auto& Slot = Slots[Idx];
++        const uintptr_t SlotHost = Slot.HostCode;
++        if (SlotHost == 0) {
++          break;
++        }
++        if (Slot.GuestAddr == GuestRIP) {
++          Host = SlotHost;
++          break;
++        }
++        Idx = (Idx + 1) & Mask;
++      } while (--Rem != 0);
++    }
++  }
+ 
+-  // Pure-integer L1/L2/L3 lookup (Dispatcher checks L1/L2 before falling through here).
+-  return Thread->LookupCache->FindBlock(Thread, GuestRIP);
++  uint32_t WakeFlags = Frame->Thread->LookupCache->Shared->Lock.TryUnlockSharedNoWake() ? COLD_WAKE_SHARED : 0U;
++  if (CTX->CodeInvalidationMutex.TryUnlockSharedNoWake()) {
++    WakeFlags |= COLD_WAKE_INVAL;
++  }
++
++  if (Host == 0) {
++    if (WakeFlags != 0) {
++      return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, WakeFlags);
++    }
++    return 0;
++  }
++
++  // Reload Cache after probe loop so no pointer stays live across FastL3 probing.
++  auto* Cache = Frame->Thread->LookupCache.get();
++  const auto& Known = Cache->KnownCachedBlocks[LookupCache::KnownBlockIndex(GuestRIP)];
++  if (Known.GuestCode != GuestRIP || Known.HostCode != Host) {
++    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
++  }
++
++  auto& L1Entry = reinterpret_cast<LookupCache::LookupCacheEntry*>(Cache->L1Pointer)[Cache->L1Index(GuestRIP)];
++  L1Entry.GuestCode = GuestRIP;
++  L1Entry.HostCode = Host;
++
++  if (!Cache->DisableL2Cache()) {
++    const size_t PageIndex = (GuestRIP & (Cache->VirtualMemSize - 1)) >> 12;
++    const size_t PageOffset = GuestRIP & 0x0FFF;
++    const auto* Pointers = reinterpret_cast<const uintptr_t*>(Cache->PagePointer);
++    const uintptr_t LocalPagePointer = Pointers[PageIndex];
++    if (!LocalPagePointer) {
++      return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, 0, COLD_DO_LOOKUP | WakeFlags);
++    }
++    auto* BlockPointers = reinterpret_cast<LookupCache::LookupCacheEntry*>(LocalPagePointer);
++    BlockPointers[PageOffset].GuestCode = GuestRIP;
++    BlockPointers[PageOffset].HostCode = Host;
++  }
++
++  uint32_t ExitFlags = WakeFlags;
++  if (Cache->DynamicL1Cache() && (++Cache->L2L3CacheHits & 0x3FF) == 0) {
++    ExitFlags |= COLD_UPDATE_L1_STATS;
++  }
++  if (ExitFlags != 0) {
++    return LookupExistingBlockColdTail(CTX, Frame, GuestRIP, Host, ExitFlags);
++  }
++  return Host;
+ }
+ 
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 200c4d0..b2d9499 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -348,8 +348,10 @@ public:
+     return (Address ^ (Address >> 13)) & L1PointerMask;
+   }
+ 
++  friend class FEXCore::Context::ContextImpl;
++
+   // Use standard AAPCS64 here; LookupExistingBlockFast provides the preserve_all boundary for JIT callers.
+-  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
++  __attribute__((noinline)) uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     // Try L1, no lock needed (GuestCode == 0 is the empty/invalidated sentinel).
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
+     if (Address != 0 && L1Entry.GuestCode == Address) {
+diff --git a/FEXCore/include/FEXCore/Utils/CompilerDefs.h b/FEXCore/include/FEXCore/Utils/CompilerDefs.h
+index 4e5fe7e..bf00ead 100644
+--- a/FEXCore/include/FEXCore/Utils/CompilerDefs.h
++++ b/FEXCore/include/FEXCore/Utils/CompilerDefs.h
+@@ -38,6 +38,16 @@
+ #endif
+ #endif
+ 
++#if defined(__has_attribute)
++#if __has_attribute(no_stack_protector)
++#define FEXCORE_NO_STACK_PROTECTOR_ATTR __attribute__((no_stack_protector))
++#else
++#define FEXCORE_NO_STACK_PROTECTOR_ATTR
++#endif
++#else
++#define FEXCORE_NO_STACK_PROTECTOR_ATTR
++#endif
++
+ // Like offsetof but for array members with a dynamic element index
+ #define ARRAY_OFFSETOF(Type, ArrayMember, Index) (offsetof(Type, ArrayMember) + sizeof(Type::ArrayMember[0]) * (Index))
+ 
+diff --git a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+index f97089b..e1abff5 100644
+--- a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
++++ b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+@@ -226,6 +226,36 @@ public:
+     return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
+   }
+ 
++  // Bounded 4-iteration non-blocking shared lock for zero-spill preserve_all callers.
++  bool TryLockSharedFast() {
++    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
++    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
++    for (unsigned i = 0; i < 4; ++i) {
++      if ((Expected & WRITE_OWNED_BIT) || (Expected & WRITE_WAITER_COUNT_MASK)) {
++        return false;
++      }
++      const uint32_t Desired = Expected + READ_OWNER_INCREMENT;
++      if ((Desired & READ_OWNER_COUNT_MASK) == 0) {
++        return false;
++      }
++      if (AtomicFutex.compare_exchange_weak(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Unlocks shared lock without calling into cold wake helper; returns true iff caller must call WakeWaitingWriter().
++  [[nodiscard]] bool TryUnlockSharedNoWake() {
++    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
++    const uint32_t Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT, std::memory_order_acq_rel) - READ_OWNER_INCREMENT;
++    return (Desired & WRITE_WAITER_COUNT_MASK) != 0 && (Desired & READ_OWNER_COUNT_MASK) == 0;
++  }
++
++  __attribute__((noinline)) void WakeWaitingWriter() {
++    FutexWakeWriter();
++  }
++
+ #if !defined(_WIN32)
+   // Initialize the internal mutex object to its default initializer state.
+   // Should only ever be used in the child process when a Linux fork() has occured.
+@@ -235,9 +265,7 @@ public:
+ #endif
+ 
+ private:
+-  // Cold shared-lock paths isolated with preserve_all + noinline so preserve_all callers
+-  // (e.g. LookupExistingBlockFast) avoid prologue/epilogue FPR/GPR spills on the uncontended path.
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void lock_shared_slow() {
++  __attribute__((noinline)) void lock_shared_slow() {
+     // Try a quick WFE read-lock.
+     if (Attempt_WFE_ReadLock()) {
+       return;
+@@ -282,16 +310,16 @@ private:
+     }
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void unlock_shared_wake() {
++  __attribute__((noinline)) void unlock_shared_wake() {
+     FutexWakeWriter();
+   }
+ 
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportReadOwnerOverflow() {
++  __attribute__((noinline)) void ReportReadOwnerOverflow() {
+     LOGMAN_THROW_A_FMT(false, "Overflow in read-owners!");
+   }
+ 
+-  FEXCORE_PRESERVE_ALL_ATTR __attribute__((noinline)) void ReportInvalidReadUnlock(uint32_t Expected) {
++  __attribute__((noinline)) void ReportInvalidReadUnlock(uint32_t Expected) {
+     LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Trying to read-unlock something write-locked!");
+     LOGMAN_THROW_A_FMT((Expected & READ_OWNER_COUNT_MASK) != 0, "Trying to read-unlock something not read-locked!");
+   }
