@@ -1,7 +1,7 @@
 # Status
 
 Measurements from October 2026: VRChat on Apple M2 / Asahi, patched FEX 2610 (developed on 2609.1). The series has since moved to
-FEX-2611.1 (tag `eac-2611.8`); the figures below were not re-measured on it, and [patches.md](patches.md) lists what changed.
+FEX-2611.1 (tag `eac-2611.9`); the figures below were not re-measured on it, and [patches.md](patches.md) lists what changed.
 This is a proof of concept on one machine — read "works" and "open" accordingly. The Works/Known limits below are the Asahi measurements; the macOS result
 (M2 MacBook Air, macOS 27, steamac libkrun guest: EAC `301`, Session Begin, world entry; about 29-44 fps on the Vulkan
 path and 76-78 fps on the fork's DXMT path) is in [macos-port.md](macos-port.md).
