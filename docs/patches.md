@@ -455,8 +455,8 @@ and apply to any program; the frame rates were only measured in VRChat.
 - **`eac-2611.8`** — a short path for syscalls that need no emulation. It is not taken while a seccomp filter is
   active, the process is traced, or Syscall User Dispatch would trap the call.
 
-Checked in the fork's CI (`eac-tests` on Arm64 and natively on x86-64, InstCountCI) up to `eac-2611.7`; `eac-2611.8` in the
-SteamOS guest on an M2: EAC `301` and six VRChat worlds on the desktop, one in VR.
+Checked in CI (`eac-tests` on Arm64 and natively on x86-64, ASM tests, InstCountCI). `eac-2611.8` also ran in the SteamOS guest
+on an M2: EAC `301` and six VRChat worlds on the desktop, one in VR.
 
 ## Applying
 
